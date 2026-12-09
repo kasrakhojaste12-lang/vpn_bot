@@ -1,0 +1,34 @@
+# -*- coding: utf-8 -*-
+"""
+کیبوردهای مربوط به نمایش پلن‌ها و تایید خرید
+"""
+from aiogram.types import InlineKeyboardMarkup
+from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+from config import PLANS, format_toman
+from callback_data import PlanCallback, ConfirmPurchaseCallback
+
+
+def get_plans_kb() -> InlineKeyboardMarkup:
+    """لیست همه پلن‌ها به تفکیک حجمی / نامحدود"""
+    builder = InlineKeyboardBuilder()
+
+    for key, plan in PLANS.items():
+        text = f"{plan['title']} - {format_toman(plan['price'])}"
+        builder.button(text=text, callback_data=PlanCallback(key=key).pack())
+
+    builder.button(text="🔙 بازگشت", callback_data="back_to_main")
+    builder.adjust(1)  # هر پلن در یک ردیف جدا
+    return builder.as_markup()
+
+
+def get_confirm_purchase_kb(plan_key: str) -> InlineKeyboardMarkup:
+    """تایید نهایی خرید یک پلن مشخص"""
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text="✅ تایید و پرداخت از کیف پول",
+        callback_data=ConfirmPurchaseCallback(key=plan_key).pack()
+    )
+    builder.button(text="🔙 انصراف", callback_data="menu_buy")
+    builder.adjust(1)
+    return builder.as_markup()
