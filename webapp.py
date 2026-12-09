@@ -1,0 +1,379 @@
+# -*- coding: utf-8 -*-
+"""
+سرور Mini App (aiohttp) که کنار ربات در همان پروسس اجرا می‌شود.
+
+- فایل‌های رابط کاربری از پوشه webapp/ سرو می‌شوند (index.html)
+- همه درخواست‌های /api/ با initData امضاشدهٔ تلگرام احراز هویت می‌شوند
+  (هیچ کاربری نمی‌تواند با تغییر user_id در درخواست، جای دیگری را بگیرد)
+- منطق مالی از services.py استفاده می‌کند تا با ربات یکسان باشد
+"""
+import hashlib
+import hmac
+import json
+import logging
+import time
+from pathlib import Path
+from urllib.parse import parse_qsl
+
+from aiogram import Bot
+from aiohttp import web
+
+import database as db
+import services
+from config import (
+    ADMIN_IDS, BOT_TOKEN, PLANS,
+    REFERRAL_BONUS_COUNT, REFERRAL_BONUS_DESCRIPTION,
+    CARD_NUMBER, CARD_HOLDER_NAME, SUPPORT_USERNAME, CHANNEL_LINK, TUTORIAL_LINK,
+    format_toman,
+)
+
+STATIC_DIR = Path(__file__).parent / "webapp"
+MAX_INIT_DATA_AGE = 24 * 3600          # initData بیشتر از ۲۴ ساعت معتبر نیست
+MAX_RECEIPT_BYTES = 8 * 1024 * 1024    # حداکثر حجم فیش
+
+
+# ===================== احراز هویت تلگرام =====================
+
+def validate_init_data(init_data: str) -> dict | None:
+    """
+    بررسی امضای initData طبق مستندات تلگرام:
+    secret = HMAC_SHA256("WebAppData", bot_token)
+    hash   = HMAC_SHA256(secret, data_check_string)
+    برمی‌گرداند dict کاربر تلگرام یا None در صورت نامعتبر بودن.
+    """
+    if not init_data:
+        return None
+    pairs = dict(parse_qsl(init_data, keep_blank_values=True))
+    received_hash = pairs.pop("hash", None)
+    if not received_hash:
+        return None
+
+    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
+    secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+    expected = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, received_hash):
+        return None
+
+    try:
+        auth_date = int(pairs.get("auth_date", "0"))
+        user = json.loads(pairs.get("user", ""))
+    except (ValueError, json.JSONDecodeError):
+        return None
+    if time.time() - auth_date > MAX_INIT_DATA_AGE:
+        return None
+    if "id" not in user:
+        return None
+    return user
+
+
+@web.middleware
+async def auth_middleware(request: web.Request, handler):
+    if not request.path.startswith("/api/"):
+        return await handler(request)
+
+    user = validate_init_data(request.headers.get("X-Telegram-Init-Data", ""))
+    if not user:
+        return web.json_response({"error": "unauthorized"}, status=401)
+
+    tg_id = int(user["id"])
+    is_admin = tg_id in ADMIN_IDS
+    request["tg_id"] = tg_id
+    request["tg_user"] = user
+    request["is_admin"] = is_admin
+
+    # کاربر باید قبلاً /start زده باشد (تا لینک دعوت ثبت شود)
+    db_user = await db.get_user(tg_id)
+    if db_user is None:
+        return web.json_response({"error": "not_registered"}, status=403)
+    if db_user["is_banned"] and not is_admin:
+        return web.json_response({"error": "banned"}, status=403)
+
+    return await handler(request)
+
+
+def require_admin(request: web.Request):
+    if not request["is_admin"]:
+        raise web.HTTPForbidden(text=json.dumps({"error": "forbidden"}), content_type="application/json")
+
+
+def service_error(e: services.ServiceError, status: int = 400) -> web.Response:
+    return web.json_response({"error": str(e)}, status=status)
+
+
+async def read_json(request: web.Request) -> dict:
+    try:
+        body = await request.json()
+    except json.JSONDecodeError:
+        raise web.HTTPBadRequest(text=json.dumps({"error": "invalid_json"}), content_type="application/json")
+    return body if isinstance(body, dict) else {}
+
+
+# ===================== صفحه اصلی =====================
+
+async def index(request: web.Request):
+    return web.FileResponse(STATIC_DIR / "index.html")
+
+
+# ===================== API کاربر =====================
+
+async def api_me(request: web.Request):
+    tg_id = request["tg_id"]
+    user = await db.get_user(tg_id)
+    return web.json_response({
+        "id": tg_id,
+        "first_name": request["tg_user"].get("first_name", ""),
+        "balance": user["wallet_balance"],
+        "balance_text": format_toman(user["wallet_balance"]),
+        "invite_count": user["invite_count"],
+        "referral_target": REFERRAL_BONUS_COUNT,
+        "referral_reward": REFERRAL_BONUS_DESCRIPTION,
+        "is_admin": request["is_admin"],
+    })
+
+
+async def api_plans(request: web.Request):
+    plans = [
+        {"key": k, **v, "price_text": format_toman(v["price"])}
+        for k, v in PLANS.items()
+    ]
+    return web.json_response({"plans": plans})
+
+
+async def api_services(request: web.Request):
+    purchases = await db.get_user_purchases(request["tg_id"])
+    items = []
+    for p in purchases:
+        plan = PLANS.get(p["plan_key"], {})
+        items.append({
+            "id": p["id"],
+            "plan_key": p["plan_key"],
+            "title": plan.get("title", p["plan_key"]),
+            "amount_text": format_toman(p["amount"]),
+            "created_at": p["created_at"][:10],
+        })
+    return web.json_response({"services": items})
+
+
+async def api_transactions(request: web.Request):
+    txs = await db.get_user_transactions(request["tg_id"])
+    items = []
+    for t in txs:
+        plan = PLANS.get(t.get("plan_key") or "", {})
+        items.append({
+            "id": t["id"],
+            "type": t["type"],
+            "status": t["status"],
+            "amount_text": format_toman(t["amount"]) if t["amount"] else "—",
+            "title": plan.get("title", ""),
+            "created_at": t["created_at"][:16],
+        })
+    return web.json_response({"transactions": items})
+
+
+async def api_buy(request: web.Request):
+    body = await read_json(request)
+    try:
+        tx_id = await services.buy_plan(
+            request.app["bot"], request["tg_id"], str(body.get("plan_key", "")),
+            request["tg_user"].get("username"),
+        )
+    except services.InsufficientBalance as e:
+        return web.json_response(
+            {"error": "insufficient_balance", "balance_text": format_toman(e.balance)}, status=402
+        )
+    except services.ServiceError as e:
+        return service_error(e)
+    return web.json_response({"ok": True, "tx_id": tx_id})
+
+
+async def api_renew(request: web.Request):
+    body = await read_json(request)
+    try:
+        tx_id = await services.renew_plan(
+            request.app["bot"], request["tg_id"], int(body.get("tx_id", 0)),
+            request["tg_user"].get("username"),
+        )
+    except services.InsufficientBalance as e:
+        return web.json_response(
+            {"error": "insufficient_balance", "balance_text": format_toman(e.balance)}, status=402
+        )
+    except services.ServiceError as e:
+        return service_error(e)
+    return web.json_response({"ok": True, "tx_id": tx_id})
+
+
+async def api_payment_info(request: web.Request):
+    return web.json_response({
+        "card_number": CARD_NUMBER,
+        "card_holder": CARD_HOLDER_NAME,
+    })
+
+
+async def api_charge(request: web.Request):
+    """ارسال فیش واریزی (multipart/form-data با فیلد receipt)"""
+    reader = await request.multipart()
+    field = await reader.next()
+    if field is None or field.name != "receipt":
+        return web.json_response({"error": "receipt_missing"}, status=400)
+
+    data = bytearray()
+    while True:
+        chunk = await field.read_chunk()
+        if not chunk:
+            break
+        data.extend(chunk)
+        if len(data) > MAX_RECEIPT_BYTES:
+            return web.json_response({"error": "file_too_large"}, status=413)
+    if not data:
+        return web.json_response({"error": "receipt_missing"}, status=400)
+
+    tx_id = await services.create_charge_request(
+        request.app["bot"], request["tg_id"], bytes(data),
+        request["tg_user"].get("username"),
+    )
+    return web.json_response({"ok": True, "tx_id": tx_id})
+
+
+async def api_referral(request: web.Request):
+    tg_id = request["tg_id"]
+    user = await db.get_user(tg_id)
+    bot_info = await request.app["bot"].get_me()
+    return web.json_response({
+        "link": f"https://t.me/{bot_info.username}?start=ref_{tg_id}",
+        "invite_count": user["invite_count"],
+        "target": REFERRAL_BONUS_COUNT,
+        "reward": REFERRAL_BONUS_DESCRIPTION,
+    })
+
+
+async def api_support(request: web.Request):
+    return web.json_response({
+        "support": SUPPORT_USERNAME,
+        "channel": CHANNEL_LINK,
+        "tutorial": TUTORIAL_LINK,
+    })
+
+
+# ===================== API ادمین =====================
+
+async def api_admin_pending(request: web.Request):
+    require_admin(request)
+    charges = await db.get_transactions_by_status("charge", "pending")
+    purchases = await db.get_transactions_by_status("purchase", "awaiting_delivery")
+
+    items = []
+    for c in charges:
+        items.append({
+            "id": c["id"], "kind": "charge", "user_id": c["user_id"],
+            "title": "شارژ کیف پول", "created_at": c["created_at"][:16],
+            "has_receipt": bool(c["receipt_photo_id"]),
+        })
+    for p in purchases:
+        plan = PLANS.get(p["plan_key"] or "", {})
+        items.append({
+            "id": p["id"], "kind": "purchase", "user_id": p["user_id"],
+            "title": plan.get("title", p["plan_key"]),
+            "amount_text": format_toman(p["amount"]),
+            "created_at": p["created_at"][:16],
+        })
+    return web.json_response({"items": items})
+
+
+async def api_admin_receipt(request: web.Request):
+    """دانلود تصویر فیش برای بررسی توسط ادمین"""
+    require_admin(request)
+    tx_id = int(request.match_info["tx_id"])
+    tx = await db.get_transaction(tx_id)
+    if not tx or not tx["receipt_photo_id"]:
+        return web.json_response({"error": "not_found"}, status=404)
+
+    bot: Bot = request.app["bot"]
+    tg_file = await bot.get_file(tx["receipt_photo_id"])
+    buf = await bot.download_file(tg_file.file_path)
+    return web.Response(body=buf.getvalue(), content_type="image/jpeg")
+
+
+async def api_admin_approve(request: web.Request):
+    require_admin(request)
+    body = await read_json(request)
+    try:
+        amount = int(body.get("amount", 0))
+        new_balance = await services.approve_charge(
+            request.app["bot"], int(body.get("tx_id", 0)), amount
+        )
+    except (TypeError, ValueError):
+        return web.json_response({"error": "invalid_amount"}, status=400)
+    except services.ServiceError as e:
+        return service_error(e)
+    return web.json_response({"ok": True, "new_balance_text": format_toman(new_balance)})
+
+
+async def api_admin_reject(request: web.Request):
+    require_admin(request)
+    body = await read_json(request)
+    try:
+        await services.reject_charge(request.app["bot"], int(body.get("tx_id", 0)))
+    except services.ServiceError as e:
+        return service_error(e)
+    return web.json_response({"ok": True})
+
+
+async def api_admin_deliver(request: web.Request):
+    require_admin(request)
+    body = await read_json(request)
+    try:
+        await services.deliver_config(
+            request.app["bot"], int(body.get("tx_id", 0)), str(body.get("config", ""))
+        )
+    except services.ServiceError as e:
+        return service_error(e)
+    return web.json_response({"ok": True})
+
+
+async def api_admin_stats(request: web.Request):
+    require_admin(request)
+    stats = await db.get_bot_stats()
+    stats["total_wallet_sum_text"] = format_toman(int(stats["total_wallet_sum"]))
+    return web.json_response(stats)
+
+
+# ===================== راه‌اندازی =====================
+
+def create_app(bot: Bot) -> web.Application:
+    app = web.Application(
+        middlewares=[auth_middleware],
+        client_max_size=MAX_RECEIPT_BYTES + 1024 * 1024,
+    )
+    app["bot"] = bot
+
+    app.router.add_get("/", index)
+    app.router.add_get("/api/me", api_me)
+    app.router.add_get("/api/plans", api_plans)
+    app.router.add_get("/api/services", api_services)
+    app.router.add_get("/api/transactions", api_transactions)
+    app.router.add_post("/api/buy", api_buy)
+    app.router.add_post("/api/renew", api_renew)
+    app.router.add_get("/api/payment-info", api_payment_info)
+    app.router.add_post("/api/charge", api_charge)
+    app.router.add_get("/api/referral", api_referral)
+    app.router.add_get("/api/support", api_support)
+
+    app.router.add_get("/api/admin/pending", api_admin_pending)
+    app.router.add_get("/api/admin/receipt/{tx_id}", api_admin_receipt)
+    app.router.add_post("/api/admin/approve", api_admin_approve)
+    app.router.add_post("/api/admin/reject", api_admin_reject)
+    app.router.add_post("/api/admin/deliver", api_admin_deliver)
+    app.router.add_get("/api/admin/stats", api_admin_stats)
+
+    app.router.add_static("/static/", STATIC_DIR, show_index=False)
+    return app
+
+
+async def start_webapp(bot: Bot, host: str, port: int) -> web.AppRunner:
+    """سرور را روی host:port بالا می‌آورد. runner را برمی‌گرداند تا در خاموشی cleanup شود."""
+    runner = web.AppRunner(create_app(bot))
+    await runner.setup()
+    site = web.TCPSite(runner, host, port)
+    await site.start()
+    logging.info("🌐 Mini App روی http://%s:%s در حال اجراست", host, port)
+    return runner

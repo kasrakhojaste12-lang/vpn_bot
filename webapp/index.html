@@ -1,0 +1,492 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>فروشگاه VPN</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --bg: var(--tg-theme-bg-color, #f4f5f7);
+    --card: var(--tg-theme-secondary-bg-color, #ffffff);
+    --text: var(--tg-theme-text-color, #1c1c1e);
+    --hint: var(--tg-theme-hint-color, #8a8a8e);
+    --accent: var(--tg-theme-button-color, #2481cc);
+    --accent-text: var(--tg-theme-button-text-color, #ffffff);
+    --ok: #2e9e5b;
+    --bad: #d14343;
+    --radius: 14px;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: Tahoma, "Segoe UI", sans-serif; font-size: 15px;
+    padding-bottom: 76px;
+  }
+  header {
+    padding: 16px; background: var(--accent); color: var(--accent-text);
+    border-radius: 0 0 var(--radius) var(--radius);
+  }
+  header h1 { margin: 0 0 4px; font-size: 18px; }
+  header .sub { opacity: .9; font-size: 13px; }
+  main { padding: 12px; }
+  .card {
+    background: var(--card); border-radius: var(--radius);
+    padding: 14px; margin-bottom: 12px;
+  }
+  .card h2 { font-size: 16px; margin: 0 0 10px; }
+  .muted { color: var(--hint); font-size: 13px; }
+  .big { font-size: 20px; font-weight: bold; }
+  button {
+    font: inherit; border: 0; border-radius: 10px; cursor: pointer;
+    background: var(--accent); color: var(--accent-text);
+    padding: 10px 14px; width: 100%;
+  }
+  button.secondary { background: transparent; color: var(--accent); border: 1px solid var(--accent); }
+  button:disabled { opacity: .5; }
+  .plan {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 12px; border: 1px solid rgba(128,128,128,.25); border-radius: 12px; margin-bottom: 8px;
+  }
+  .plan.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+  .plan .price { font-weight: bold; white-space: nowrap; }
+  .row { display: flex; justify-content: space-between; gap: 8px; padding: 8px 0; border-bottom: 1px solid rgba(128,128,128,.15); }
+  .row:last-child { border-bottom: 0; }
+  .badge { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: rgba(128,128,128,.15); white-space: nowrap; }
+  .badge.ok { background: rgba(46,158,91,.15); color: var(--ok); }
+  .badge.wait { background: rgba(230,160,0,.18); color: #b07a00; }
+  .badge.bad { background: rgba(209,67,67,.15); color: var(--bad); }
+  input, textarea {
+    width: 100%; font: inherit; padding: 10px; border-radius: 10px;
+    border: 1px solid rgba(128,128,128,.35); background: var(--bg); color: var(--text);
+    margin-bottom: 8px;
+  }
+  textarea { min-height: 90px; direction: ltr; text-align: left; }
+  .code {
+    direction: ltr; text-align: left; background: var(--bg); padding: 8px;
+    border-radius: 8px; font-family: monospace; word-break: break-all; font-size: 13px;
+  }
+  .toast {
+    position: fixed; left: 12px; right: 12px; bottom: 80px; padding: 12px;
+    border-radius: 12px; background: #222; color: #fff; text-align: center;
+    opacity: 0; transition: opacity .2s; pointer-events: none; z-index: 10;
+  }
+  .toast.show { opacity: 1; }
+  nav {
+    position: fixed; bottom: 0; left: 0; right: 0; display: flex;
+    background: var(--card); border-top: 1px solid rgba(128,128,128,.2);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  nav button {
+    flex: 1; background: transparent; color: var(--hint); border-radius: 0;
+    padding: 8px 2px; font-size: 12px; width: auto;
+  }
+  nav button.active { color: var(--accent); font-weight: bold; }
+  .hidden { display: none !important; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .stat { background: var(--bg); border-radius: 10px; padding: 10px; text-align: center; }
+  .stat .n { font-size: 18px; font-weight: bold; }
+  .stat .l { font-size: 12px; color: var(--hint); }
+  .error-screen { padding: 24px; text-align: center; }
+</style>
+</head>
+<body>
+
+<div id="app-error" class="error-screen hidden">
+  <h2>⛔️ دسترسی ممکن نیست</h2>
+  <p id="app-error-text" class="muted"></p>
+</div>
+
+<div id="app">
+  <header>
+    <h1 id="hello">خوش آمدید</h1>
+    <div class="sub" id="balance-line">در حال بارگذاری...</div>
+  </header>
+
+  <main>
+    <!-- ===================== خرید ===================== -->
+    <section data-tab="buy">
+      <div class="card">
+        <h2>🛒 انتخاب پلن</h2>
+        <div id="plans"></div>
+        <button id="buy-btn" disabled>خرید از کیف پول</button>
+        <p class="muted" style="margin:8px 0 0">مبلغ از موجودی کیف پول کسر می‌شود. در صورت کمبود موجودی، ابتدا شارژ کنید.</p>
+      </div>
+    </section>
+
+    <!-- ===================== سرویس‌ها ===================== -->
+    <section data-tab="services" class="hidden">
+      <div class="card">
+        <h2>📦 سرویس‌های فعال</h2>
+        <div id="services"></div>
+      </div>
+      <div class="card">
+        <h2>♻️ تمدید</h2>
+        <p class="muted">برای تمدید، سرویس موردنظر را انتخاب کنید.</p>
+        <div id="renew-list"></div>
+      </div>
+    </section>
+
+    <!-- ===================== کیف پول ===================== -->
+    <section data-tab="wallet" class="hidden">
+      <div class="card">
+        <h2>💰 کیف پول</h2>
+        <div class="big" id="wallet-balance">—</div>
+      </div>
+      <div class="card">
+        <h2>💳 شارژ کیف پول</h2>
+        <p class="muted">مبلغ دلخواه را به کارت زیر واریز کنید و عکس فیش را ارسال کنید.</p>
+        <div class="row"><span>شماره کارت</span><span class="code" id="card-number">—</span></div>
+        <div class="row"><span>به نام</span><span id="card-holder">—</span></div>
+        <div style="margin-top:12px">
+          <input type="file" id="receipt" accept="image/*">
+          <button id="charge-btn">ارسال فیش</button>
+        </div>
+      </div>
+      <div class="card">
+        <h2>🧾 تاریخچه تراکنش‌ها</h2>
+        <div id="transactions"></div>
+      </div>
+    </section>
+
+    <!-- ===================== دعوت ===================== -->
+    <section data-tab="invite" class="hidden">
+      <div class="card">
+        <h2>🎁 دعوت دوستان</h2>
+        <div class="grid2" style="margin-bottom:10px">
+          <div class="stat"><div class="n" id="inv-count">0</div><div class="l">دعوت موفق</div></div>
+          <div class="stat"><div class="n" id="inv-left">—</div><div class="l">باقی‌مانده</div></div>
+        </div>
+        <p class="muted" id="inv-reward"></p>
+        <div class="code" id="inv-link" style="margin:10px 0"></div>
+        <button id="copy-link-btn">کپی لینک دعوت</button>
+      </div>
+    </section>
+
+    <!-- ===================== راهنما ===================== -->
+    <section data-tab="help" class="hidden">
+      <div class="card">
+        <h2>🎓 آموزش اتصال</h2>
+        <button id="tutorial-btn">مشاهده آموزش</button>
+      </div>
+      <div class="card">
+        <h2>🆘 پشتیبانی</h2>
+        <p id="support-line" class="muted"></p>
+        <button id="support-btn" class="secondary">ارتباط با پشتیبانی</button>
+      </div>
+    </section>
+
+    <!-- ===================== ادمین ===================== -->
+    <section data-tab="admin" class="hidden" id="admin-section">
+      <div class="card">
+        <h2>📊 آمار</h2>
+        <div class="grid2" id="admin-stats"></div>
+      </div>
+      <div class="card">
+        <h2>⏳ در انتظار بررسی</h2>
+        <button class="secondary" id="admin-refresh" style="margin-bottom:8px">بروزرسانی</button>
+        <div id="admin-pending"></div>
+      </div>
+    </section>
+  </main>
+
+  <nav id="tabbar">
+    <button data-go="buy" class="active">🛒 خرید</button>
+    <button data-go="services">📦 سرویس‌ها</button>
+    <button data-go="wallet">💰 کیف پول</button>
+    <button data-go="invite">🎁 دعوت</button>
+    <button data-go="help">🆘 راهنما</button>
+    <button data-go="admin" id="admin-tab" class="hidden">🛠 ادمین</button>
+  </nav>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+(function () {
+  const tg = window.Telegram && window.Telegram.WebApp;
+  const initData = tg ? tg.initData : "";
+  let me = null;
+  let info = null;           // payment-info, support
+  let selectedPlan = null;
+  let plansCache = [];
+
+  if (tg) { tg.ready(); tg.expand(); }
+
+  function fa(s) { return String(s ?? ""); }
+  function esc(s) {
+    return fa(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  }
+  function toast(msg) {
+    const t = document.getElementById("toast");
+    t.textContent = msg; t.classList.add("show");
+    clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove("show"), 2600);
+  }
+  function alertMsg(msg) { tg ? tg.showAlert(msg) : toast(msg); }
+
+  async function api(path, opts = {}) {
+    const headers = { "X-Telegram-Init-Data": initData };
+    if (opts.body && !(opts.body instanceof FormData)) headers["Content-Type"] = "application/json";
+    const res = await fetch(path, {
+      method: opts.method || (opts.body ? "POST" : "GET"),
+      headers,
+      body: opts.body instanceof FormData ? opts.body
+          : opts.body ? JSON.stringify(opts.body) : undefined,
+    });
+    let data = {};
+    try { data = await res.json(); } catch (_) {}
+    if (!res.ok) {
+      const err = new Error(data.error || ("HTTP " + res.status));
+      err.status = res.status; err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
+  const ERRORS = {
+    not_registered: "ابتدا ربات را در گفتگوی تلگرام با دستور /start فعال کنید.",
+    banned: "دسترسی شما مسدود شده است.",
+    unauthorized: "احراز هویت ناموفق بود. لطفاً Mini App را دوباره از داخل ربات باز کنید.",
+    insufficient_balance: "موجودی کیف پول کافی نیست.",
+    file_too_large: "حجم فایل بیش از حد مجاز است.",
+    receipt_missing: "فیش انتخاب نشده است.",
+    forbidden: "دسترسی ادمین ندارید.",
+  };
+  function errText(e) { return ERRORS[e.message] || e.message; }
+
+  // ---------- تب‌ها ----------
+  function showTab(name) {
+    document.querySelectorAll("[data-tab]").forEach(s => s.classList.toggle("hidden", s.dataset.tab !== name));
+    document.querySelectorAll("nav [data-go]").forEach(b => b.classList.toggle("active", b.dataset.go === name));
+    if (name === "services") loadServices();
+    if (name === "wallet") loadWallet();
+    if (name === "admin") loadAdmin();
+    window.scrollTo(0, 0);
+  }
+  document.querySelectorAll("nav [data-go]").forEach(b =>
+    b.addEventListener("click", () => showTab(b.dataset.go)));
+
+  // ---------- خرید ----------
+  function renderPlans() {
+    const box = document.getElementById("plans");
+    box.innerHTML = plansCache.map(p => `
+      <div class="plan ${selectedPlan === p.key ? "selected" : ""}" data-key="${esc(p.key)}">
+        <div>
+          <div>${esc(p.title)}</div>
+          <div class="muted">${p.type === "unlimited" ? "نامحدود" : "حجمی"}</div>
+        </div>
+        <div class="price">${esc(p.price_text)}</div>
+      </div>`).join("");
+    box.querySelectorAll(".plan").forEach(el => el.addEventListener("click", () => {
+      selectedPlan = el.dataset.key; renderPlans();
+      document.getElementById("buy-btn").disabled = false;
+    }));
+  }
+
+  async function buySelected() {
+    if (!selectedPlan) return;
+    const plan = plansCache.find(p => p.key === selectedPlan);
+    const ok = await confirmDialog(`خرید ${plan.title} به مبلغ ${plan.price_text} از کیف پول؟`);
+    if (!ok) return;
+    const btn = document.getElementById("buy-btn");
+    btn.disabled = true;
+    try {
+      const r = await api("/api/buy", { body: { plan_key: selectedPlan } });
+      toast(`✅ سفارش ثبت شد (شماره ${r.tx_id}). پس از بررسی، کانفیگ در ربات ارسال می‌شود.`);
+      selectedPlan = null; renderPlans(); await refreshMe();
+    } catch (e) {
+      alertMsg(errText(e));
+    } finally {
+      btn.disabled = !selectedPlan;
+    }
+  }
+
+  function confirmDialog(text) {
+    if (tg && tg.showConfirm) return new Promise(res => tg.showConfirm(text, res));
+    return Promise.resolve(window.confirm(text));
+  }
+
+  // ---------- سرویس‌ها و تمدید ----------
+  async function loadServices() {
+    const { services } = await api("/api/services");
+    document.getElementById("services").innerHTML = services.length
+      ? services.map(s => `<div class="row"><span>${esc(s.title)}</span><span class="muted">${esc(s.created_at)}</span></div>`).join("")
+      : `<p class="muted">سرویس فعالی ندارید.</p>`;
+    document.getElementById("renew-list").innerHTML = services.length
+      ? services.map(s => `<button class="secondary" style="margin-bottom:8px" data-renew="${s.id}">♻️ تمدید ${esc(s.title)}</button>`).join("")
+      : "";
+    document.querySelectorAll("[data-renew]").forEach(b => b.addEventListener("click", async () => {
+      const ok = await confirmDialog("تمدید این سرویس از کیف پول انجام شود؟");
+      if (!ok) return;
+      try {
+        const r = await api("/api/renew", { body: { tx_id: Number(b.dataset.renew) } });
+        toast(`✅ تمدید ثبت شد (شماره ${r.tx_id}).`);
+        await refreshMe();
+      } catch (e) { alertMsg(errText(e)); }
+    }));
+  }
+
+  // ---------- کیف پول ----------
+  async function loadWallet() {
+    document.getElementById("wallet-balance").textContent = me ? me.balance_text : "—";
+    if (!info) info = await api("/api/payment-info");
+    document.getElementById("card-number").textContent = info.card_number;
+    document.getElementById("card-holder").textContent = info.card_holder;
+
+    const { transactions } = await api("/api/transactions");
+    const statusMap = {
+      pending: ["در انتظار بررسی", "wait"], approved: ["تایید شد", "ok"],
+      rejected: ["رد شد", "bad"], awaiting_delivery: ["در انتظار کانفیگ", "wait"],
+      delivered: ["تحویل شد", "ok"],
+    };
+    const typeMap = { charge: "شارژ", purchase: "خرید" };
+    document.getElementById("transactions").innerHTML = transactions.length
+      ? transactions.map(t => {
+          const [label, cls] = statusMap[t.status] || [t.status, ""];
+          return `<div class="row">
+            <div><div>${esc(typeMap[t.type] || t.type)} ${esc(t.title)}</div>
+            <div class="muted">${esc(t.created_at)} · ${esc(t.amount_text)}</div></div>
+            <span class="badge ${cls}">${label}</span></div>`;
+        }).join("")
+      : `<p class="muted">تراکنشی ثبت نشده است.</p>`;
+  }
+
+  document.getElementById("charge-btn").addEventListener("click", async () => {
+    const file = document.getElementById("receipt").files[0];
+    if (!file) return alertMsg("لطفاً عکس فیش را انتخاب کنید.");
+    if (file.size > 8 * 1024 * 1024) return alertMsg("حجم فایل بیش از ۸ مگابایت است.");
+    const btn = document.getElementById("charge-btn");
+    btn.disabled = true;
+    try {
+      const fd = new FormData();
+      fd.append("receipt", file, file.name || "receipt.jpg");
+      await api("/api/charge", { body: fd });
+      document.getElementById("receipt").value = "";
+      toast("✅ فیش ارسال شد و پس از تایید ادمین به کیف پول اضافه می‌شود.");
+      loadWallet();
+    } catch (e) { alertMsg(errText(e)); }
+    finally { btn.disabled = false; }
+  });
+
+  // ---------- دعوت ----------
+  async function loadReferral() {
+    const r = await api("/api/referral");
+    document.getElementById("inv-count").textContent = r.invite_count;
+    document.getElementById("inv-left").textContent = Math.max(r.target - r.invite_count, 0);
+    document.getElementById("inv-reward").textContent =
+      `با دعوت ${r.target} نفر، جایزه «${r.reward}» دریافت می‌کنید.`;
+    document.getElementById("inv-link").textContent = r.link;
+    document.getElementById("copy-link-btn").onclick = async () => {
+      try { await navigator.clipboard.writeText(r.link); toast("لینک کپی شد."); }
+      catch (_) { toast(r.link); }
+    };
+  }
+  document.querySelector('nav [data-go="invite"]').addEventListener("click", loadReferral);
+
+  // ---------- راهنما ----------
+  document.getElementById("tutorial-btn").addEventListener("click", async () => {
+    const s = await api("/api/support");
+    if (s.tutorial) tg ? tg.openLink(s.tutorial) : window.open(s.tutorial, "_blank");
+  });
+  document.getElementById("support-btn").addEventListener("click", async () => {
+    const s = await api("/api/support");
+    const handle = (s.support || "").replace(/^@/, "");
+    if (handle && tg) tg.openTelegramLink("https://t.me/" + handle);
+  });
+
+  // ---------- ادمین ----------
+  async function loadAdmin() {
+    const [stats, pending] = await Promise.all([api("/api/admin/stats"), api("/api/admin/pending")]);
+    document.getElementById("admin-stats").innerHTML = [
+      ["کل کاربران", stats.total_users], ["مسدود", stats.banned_users],
+      ["خرید موفق", stats.successful_purchases], ["شارژ تایید شده", stats.successful_charges],
+    ].map(([l, n]) => `<div class="stat"><div class="n">${esc(n)}</div><div class="l">${l}</div></div>`).join("")
+      + `<div class="stat" style="grid-column:span 2"><div class="n" style="font-size:15px">${esc(stats.total_wallet_sum_text)}</div><div class="l">مجموع موجودی کیف پول‌ها</div></div>`;
+
+    const box = document.getElementById("admin-pending");
+    if (!pending.items.length) { box.innerHTML = `<p class="muted">موردی در انتظار نیست.</p>`; return; }
+    box.innerHTML = pending.items.map(it => {
+      const actions = it.kind === "charge"
+        ? `<div class="grid2" style="margin-top:8px">
+             <button class="secondary" data-receipt="${it.id}">📷 فیش</button>
+             <button class="secondary" data-reject="${it.id}">❌ رد</button>
+           </div>
+           <input type="number" inputmode="numeric" placeholder="مبلغ فیش (تومان)" data-amount-for="${it.id}" style="margin-top:8px">
+           <button data-approve="${it.id}">✅ تایید و شارژ</button>`
+        : `<textarea placeholder="متن کانفیگ را وارد کنید" data-config-for="${it.id}"></textarea>
+           <button data-deliver="${it.id}">📤 ارسال کانفیگ به کاربر</button>`;
+      return `<div class="card" style="margin-bottom:10px">
+        <div class="row" style="border:0;padding:0"><span>${esc(it.title)} · #${it.id}</span><span class="muted">${esc(it.created_at)}</span></div>
+        <div class="muted">کاربر: <span class="code" style="display:inline-block">${esc(it.user_id)}</span>${it.amount_text ? " · " + esc(it.amount_text) : ""}</div>
+        ${actions}
+      </div>`;
+    }).join("");
+
+    box.querySelectorAll("[data-receipt]").forEach(b => b.addEventListener("click", () => showReceipt(b.dataset.receipt)));
+    box.querySelectorAll("[data-reject]").forEach(b => b.addEventListener("click", async () => {
+      if (!(await confirmDialog("این فیش رد شود؟"))) return;
+      try { await api("/api/admin/reject", { body: { tx_id: Number(b.dataset.reject) } }); toast("رد شد."); loadAdmin(); }
+      catch (e) { alertMsg(errText(e)); }
+    }));
+    box.querySelectorAll("[data-approve]").forEach(b => b.addEventListener("click", async () => {
+      const id = b.dataset.approve;
+      const amount = Number(box.querySelector(`[data-amount-for="${id}"]`).value);
+      if (!amount || amount <= 0) return alertMsg("مبلغ معتبر وارد کنید.");
+      if (!(await confirmDialog(`تایید شارژ ${amount.toLocaleString("en-US")} تومان؟`))) return;
+      try { await api("/api/admin/approve", { body: { tx_id: Number(id), amount } }); toast("✅ کیف پول شارژ شد."); loadAdmin(); }
+      catch (e) { alertMsg(e.message); }
+    }));
+    box.querySelectorAll("[data-deliver]").forEach(b => b.addEventListener("click", async () => {
+      const id = b.dataset.deliver;
+      const config = box.querySelector(`[data-config-for="${id}"]`).value.trim();
+      if (!config) return alertMsg("متن کانفیگ را وارد کنید.");
+      try { await api("/api/admin/deliver", { body: { tx_id: Number(id), config } }); toast("✅ کانفیگ ارسال شد."); loadAdmin(); }
+      catch (e) { alertMsg(e.message); }
+    }));
+  }
+
+  async function showReceipt(txId) {
+    try {
+      const res = await fetch(`/api/admin/receipt/${txId}`, { headers: { "X-Telegram-Init-Data": initData } });
+      if (!res.ok) throw new Error("not_found");
+      const url = URL.createObjectURL(await res.blob());
+      window.open(url, "_blank");
+    } catch (_) { alertMsg("فیش یافت نشد."); }
+  }
+  document.getElementById("admin-refresh").addEventListener("click", loadAdmin);
+
+  // ---------- شروع ----------
+  async function refreshMe() {
+    me = await api("/api/me");
+    document.getElementById("hello").textContent = `سلام ${me.first_name} عزیز 👋`;
+    document.getElementById("balance-line").textContent = `موجودی کیف پول: ${me.balance_text}`;
+    document.getElementById("wallet-balance").textContent = me.balance_text;
+    if (me.is_admin) document.getElementById("admin-tab").classList.remove("hidden");
+  }
+
+  async function init() {
+    if (!initData) {
+      document.getElementById("app").classList.add("hidden");
+      document.getElementById("app-error").classList.remove("hidden");
+      document.getElementById("app-error-text").textContent = "این صفحه باید از داخل ربات تلگرام باز شود.";
+      return;
+    }
+    try {
+      await refreshMe();
+      const { plans } = await api("/api/plans");
+      plansCache = plans;
+      renderPlans();
+      const s = await api("/api/support");
+      document.getElementById("support-line").textContent = `آیدی پشتیبانی: ${s.support}`;
+      document.getElementById("buy-btn").addEventListener("click", buySelected);
+    } catch (e) {
+      document.getElementById("app").classList.add("hidden");
+      document.getElementById("app-error").classList.remove("hidden");
+      document.getElementById("app-error-text").textContent = errText(e);
+    }
+  }
+  init();
+})();
+</script>
+</body>
+</html>

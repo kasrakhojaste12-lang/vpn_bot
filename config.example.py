@@ -24,6 +24,13 @@ SUPPORT_USERNAME = "@YourSupportUsername"
 CHANNEL_LINK = "@YourChannel"
 TUTORIAL_LINK = "https://t.me/YourChannel/2"  # لینک پست آموزش نصب
 
+# ===================== Mini App (وب‌اپلیکیشن تلگرام) =====================
+# آدرس HTTPS که به پورت WEBAPP_PORT این سرور وصل است (مثلاً از طریق Nginx/Caddy یا Cloudflare Tunnel).
+# تلگرام فقط آدرس HTTPS قبول می‌کند. اگر خالی باشد، دکمه‌های Mini App نمایش داده نمی‌شوند.
+WEBAPP_URL = os.getenv("WEBAPP_URL", "")          # مثال: https://vpn.example.com/
+WEBAPP_HOST = os.getenv("WEBAPP_HOST", "127.0.0.1")
+WEBAPP_PORT = int(os.getenv("WEBAPP_PORT", "8080"))
+
 # ===================== تنظیمات سیستم دعوت =====================
 REFERRAL_BONUS_COUNT = 5          # تعداد دعوت لازم برای دریافت جایزه
 REFERRAL_BONUS_DESCRIPTION = "۱ هفته کانفیگ رایگان"

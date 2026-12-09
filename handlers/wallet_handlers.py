@@ -17,6 +17,8 @@ from callback_data import ChargeDecisionCallback
 from keyboards.main_menu import get_back_to_menu_kb
 from keyboards.admin_kb import get_charge_decision_kb
 from states import WalletStates, AdminApproveStates
+from filters import IsAdmin
+import services
 
 router = Router(name="wallet_handlers")
 
@@ -95,25 +97,19 @@ async def process_receipt_invalid(message: Message):
 
 # ===================== تصمیم ادمین روی فیش (تایید/رد) =====================
 
-@router.callback_query(ChargeDecisionCallback.filter(F.action == "reject"))
+@router.callback_query(ChargeDecisionCallback.filter(F.action == "reject"), IsAdmin())
 async def cb_reject_charge(callback: CallbackQuery, callback_data: ChargeDecisionCallback, bot: Bot):
-    tx = await db.get_transaction(callback_data.tx_id)
-    if not tx:
-        await callback.answer("تراکنش یافت نشد.", show_alert=True)
+    try:
+        await services.reject_charge(bot, callback_data.tx_id)
+    except services.ServiceError as e:
+        await callback.answer(str(e), show_alert=True)
         return
 
-    await db.update_transaction_status(callback_data.tx_id, "rejected")
-
-    try:
-        await bot.send_message(tx["user_id"], "❌ متاسفانه فیش واریزی شما رد شد. در صورت اشتباه، با پشتیبانی در ارتباط باشید.")
-    except Exception:
-        pass
-
-    await callback.message.edit_caption(caption=callback.message.caption + "\n\n❌ این فیش رد شد.")
+    await callback.message.edit_caption(caption=(callback.message.caption or "") + "\n\n❌ این فیش رد شد.")
     await callback.answer("رد شد.")
 
 
-@router.callback_query(ChargeDecisionCallback.filter(F.action == "approve"))
+@router.callback_query(ChargeDecisionCallback.filter(F.action == "approve"), IsAdmin())
 async def cb_approve_charge_start(callback: CallbackQuery, callback_data: ChargeDecisionCallback, state: FSMContext):
     tx = await db.get_transaction(callback_data.tx_id)
     if not tx:
@@ -135,26 +131,11 @@ async def process_approve_amount(message: Message, state: FSMContext, bot: Bot):
     tx_id = data.get("tx_id")
     amount = int(message.text)
 
-    tx = await db.get_transaction(tx_id)
-    if not tx:
-        await message.answer("❌ تراکنش یافت نشد.")
-        await state.clear()
-        return
-
-    # به‌روزرسانی وضعیت تراکنش و افزایش موجودی کاربر
-    await db.update_transaction_status(tx_id, "approved", amount=amount)
-    new_balance = await db.update_balance(tx["user_id"], amount)
-
-    await message.answer(f"✅ مبلغ {format_toman(amount)} به کیف پول کاربر اضافه شد.")
-
     try:
-        await bot.send_message(
-            tx["user_id"],
-            f"✅ کیف پول شما به مبلغ {format_toman(amount)} شارژ شد.\n"
-            f"💰 موجودی جدید: {format_toman(new_balance)}"
-        )
-    except Exception:
-        pass
+        await services.approve_charge(bot, tx_id, amount)
+        await message.answer(f"✅ مبلغ {format_toman(amount)} به کیف پول کاربر اضافه شد.")
+    except services.ServiceError as e:
+        await message.answer(f"❌ {e}")
 
     await state.clear()
 

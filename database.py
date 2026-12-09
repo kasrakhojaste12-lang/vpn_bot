@@ -99,6 +99,21 @@ async def update_balance(telegram_id: int, delta: int) -> int:
         return row[0] if row else 0
 
 
+async def debit_wallet(telegram_id: int, amount: int) -> bool:
+    """
+    کسر atomic از کیف پول: فقط در صورتی کسر می‌کند که موجودی کافی باشد.
+    (جلوگیری از موجودی منفی در صورت کلیک دوباره یا درخواست‌های همزمان)
+    """
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute(
+            """UPDATE users SET wallet_balance = wallet_balance - ?
+               WHERE telegram_id = ? AND wallet_balance >= ?""",
+            (amount, telegram_id, amount)
+        )
+        await db.commit()
+        return cursor.rowcount == 1
+
+
 async def set_ban_status(telegram_id: int, is_banned: bool):
     async with aiosqlite.connect(DB_NAME) as db:
         await db.execute(
@@ -177,6 +192,33 @@ async def update_transaction_status(tx_id: int, status: str, amount: int = None)
         await db.commit()
 
 
+async def set_receipt_photo(tx_id: int, photo_id: str):
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute(
+            "UPDATE transactions SET receipt_photo_id = ? WHERE id = ?",
+            (photo_id, tx_id)
+        )
+        await db.commit()
+
+
+async def claim_transaction(tx_id: int, tx_type: str, expected_status: str,
+                            new_status: str, amount: int = None) -> bool:
+    """
+    تغییر وضعیت فقط در صورتی که وضعیت فعلی همان expected_status باشد (atomic).
+    برمی‌گرداند True اگر این فراخوانی واقعاً تراکنش را تغییر داد.
+    از دوبار تایید/تحویل شدن یک تراکنش جلوگیری می‌کند.
+    """
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute(
+            """UPDATE transactions
+               SET status = ?, amount = COALESCE(?, amount)
+               WHERE id = ? AND type = ? AND status = ?""",
+            (new_status, amount, tx_id, tx_type, expected_status)
+        )
+        await db.commit()
+        return cursor.rowcount == 1
+
+
 async def get_user_purchases(user_id: int) -> list[dict]:
     """لیست خریدهای موفق (تحویل داده شده) یک کاربر - برای بخش «سرویس‌های من»"""
     async with aiosqlite.connect(DB_NAME) as db:
@@ -186,6 +228,31 @@ async def get_user_purchases(user_id: int) -> list[dict]:
                WHERE user_id = ? AND type = 'purchase' AND status = 'delivered'
                ORDER BY created_at DESC""",
             (user_id,)
+        )
+        rows = await cursor.fetchall()
+        return [dict(r) for r in rows]
+
+
+async def get_user_transactions(user_id: int, limit: int = 50) -> list[dict]:
+    """همه تراکنش‌های یک کاربر (شارژ و خرید) - جدیدترین اول"""
+    async with aiosqlite.connect(DB_NAME) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            """SELECT * FROM transactions WHERE user_id = ?
+               ORDER BY id DESC LIMIT ?""",
+            (user_id, limit)
+        )
+        rows = await cursor.fetchall()
+        return [dict(r) for r in rows]
+
+
+async def get_transactions_by_status(tx_type: str, status: str) -> list[dict]:
+    """تراکنش‌ها بر اساس نوع و وضعیت - برای لیست‌های انتظار ادمین"""
+    async with aiosqlite.connect(DB_NAME) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            "SELECT * FROM transactions WHERE type = ? AND status = ? ORDER BY id ASC",
+            (tx_type, status)
         )
         rows = await cursor.fetchall()
         return [dict(r) for r in rows]

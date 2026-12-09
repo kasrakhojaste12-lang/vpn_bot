@@ -3,10 +3,14 @@
 منوی اصلی ربات (کیبورد اینلاین) + متن هدر داینامیک
 """
 from datetime import datetime
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+import config
 from config import SUPPORT_USERNAME, CHANNEL_LINK
+
+# اگر config.py قدیمی باشد و WEBAPP_URL نداشته باشد، Mini App فقط غیرفعال می‌شود
+WEBAPP_URL = getattr(config, "WEBAPP_URL", "")
 
 
 def get_main_menu_text(first_name: str = "") -> str:
@@ -46,6 +50,10 @@ def get_main_menu_kb() -> InlineKeyboardMarkup:
     builder.row(
         InlineKeyboardButton(text="🎁 دعوت دوستان (بونوس)", callback_data="menu_invite"),
     )
+    if WEBAPP_URL:
+        builder.row(
+            InlineKeyboardButton(text="🛍 باز کردن فروشگاه (Mini App)", web_app=WebAppInfo(url=WEBAPP_URL)),
+        )
     return builder.as_markup()
 
 

@@ -11,6 +11,7 @@ from aiogram.types import CallbackQuery, Message
 from callback_data import ReferralSendConfigCallback
 from states import ReferralConfigStates
 from filters import IsAdmin
+import services
 
 router = Router(name="referral_handlers")
 
@@ -31,12 +32,9 @@ async def process_referral_config_text(message: Message, state: FSMContext, bot:
     target_user_id = data.get("target_user_id")
 
     try:
-        await bot.send_message(
-            target_user_id,
-            f"🎁 تبریک! جایزه دعوت دوستان شما آماده است:\n\n{message.text}"
-        )
+        await services.deliver_referral_config(bot, target_user_id, message.text)
         await message.answer("✅ کانفیگ جایزه با موفقیت برای کاربر ارسال شد.")
-    except Exception as e:
-        await message.answer(f"❌ خطا در ارسال: {e}")
+    except services.ServiceError as e:
+        await message.answer(f"❌ {e}")
 
     await state.clear()
