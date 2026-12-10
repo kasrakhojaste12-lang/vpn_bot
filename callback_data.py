@@ -40,3 +40,8 @@ class ReferralSendConfigCallback(CallbackData, prefix="refcfg"):
 class MyServiceRenewCallback(CallbackData, prefix="renew"):
     """تمدید یک سرویس مشخص از روی تراکنش قبلی"""
     tx_id: int
+
+
+class ServiceCategoryCallback(CallbackData, prefix="service_cat"):
+    """انتخاب دسته‌بندی سرویس در منوی خرید"""
+    category: str

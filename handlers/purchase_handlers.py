@@ -11,8 +11,8 @@ from aiogram.types import CallbackQuery, Message
 
 import database as db
 from config import PLANS, format_toman
-from callback_data import PlanCallback, ConfirmPurchaseCallback, SendConfigCallback, MyServiceRenewCallback
-from keyboards.plans_kb import get_plans_kb, get_confirm_purchase_kb
+from callback_data import PlanCallback, ConfirmPurchaseCallback, SendConfigCallback, MyServiceRenewCallback, ServiceCategoryCallback
+from keyboards.plans_kb import get_plans_kb, get_confirm_purchase_kb, get_service_categories_kb, get_category_plans_kb
 from keyboards.main_menu import get_back_to_menu_kb
 from states import AdminConfigStates
 from filters import IsAdmin
@@ -21,14 +21,29 @@ import services
 router = Router(name="purchase_handlers")
 
 
-# ===================== نمایش لیست پلن‌ها =====================
+# ===================== نمایش دسته‌بندی‌های سرویس =====================
 
 @router.callback_query(F.data == "menu_buy")
 async def cb_show_plans(callback: CallbackQuery):
-    text = "🛒 لطفاً یکی از پلن‌های زیر را انتخاب کنید:"
-    await callback.message.edit_text(text, reply_markup=get_plans_kb())
+    text = "دسته بندی سرویس مورد نظرت رو انتخاب کن."
+    await callback.message.edit_text(text, reply_markup=get_service_categories_kb())
     await callback.answer()
 
+
+@router.callback_query(ServiceCategoryCallback.filter())
+async def cb_service_category(callback: CallbackQuery, callback_data: ServiceCategoryCallback):
+    category = callback_data.category
+    titles = {
+        "unlimited": "نامگذاری",
+        "volume": "حجمی",
+        "special": "پیشنهاد ویژه",
+    }
+    text = f"دسته‌بندی: {titles.get(category, category)}\nیک پلن را انتخاب کنید:"
+    await callback.message.edit_text(text, reply_markup=get_category_plans_kb(category))
+    await callback.answer()
+
+
+# ===================== نمایش لیست پلن‌ها =====================
 
 @router.callback_query(PlanCallback.filter())
 async def cb_plan_selected(callback: CallbackQuery, callback_data: PlanCallback):

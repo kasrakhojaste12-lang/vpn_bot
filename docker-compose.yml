@@ -1,0 +1,15 @@
+services:
+  bot:
+    build: .
+    image: vpn_bot:latest
+    container_name: vpn_bot
+    restart: unless-stopped
+    environment:
+      DB_NAME: /data/vpnbot.db
+    volumes:
+      - ./data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
