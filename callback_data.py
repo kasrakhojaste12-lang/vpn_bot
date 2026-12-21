@@ -42,6 +42,68 @@ class MyServiceRenewCallback(CallbackData, prefix="renew"):
     tx_id: int
 
 
+class EndedServiceCallback(CallbackData, prefix="endrev"):
+    """دکمه «تمدید سرویس» در اعلان پایان سرویس (پولی یا تست)"""
+    kind: str
+    service_id: int
+
+
 class ServiceCategoryCallback(CallbackData, prefix="service_cat"):
     """انتخاب دسته‌بندی سرویس در منوی خرید"""
     category: str
+
+
+class DynamicMenuCallback(CallbackData, prefix="dm"):
+    """کلیک روی گزینه داینامیک منو (متن پاسخ یا زیرمنو) از جدول menu_items"""
+    id: int
+
+
+class DynamicBackCallback(CallbackData, prefix="db"):
+    """بازگشت از زیرمنو/صفحه متن به منوی والد (target_id=0 یعنی منوی اصلی)"""
+    target_id: int
+
+
+class ApprovePurchaseCallback(CallbackData, prefix="approve_buy"):
+    """تایید سفارش خرید و ساخت خودکار کانفیگ در پنل PasarGuard (فقط ادمین)"""
+    tx_id: int
+
+
+class RetryProvisioningCallback(CallbackData, prefix="retry_buy"):
+    """تلاش مجدد برای ساخت خودکار کانفیگ سفارش ناموفق (فقط ادمین)"""
+    tx_id: int
+
+
+class RefundPurchaseCallback(CallbackData, prefix="refund_buy"):
+    """باز کردن تاییدیه «عدم ارسال و بازگشت وجه به کیف پول» (فقط ادمین)"""
+    tx_id: int
+
+
+class RefundDecisionCallback(CallbackData, prefix="refund_dec"):
+    """تصمیم ادمین در تاییدیه بازگشت وجه: confirm | reason | cancel"""
+    action: str
+    tx_id: int
+
+
+class DiscountApplyCallback(CallbackData, prefix="disc_apply"):
+    """درخواست ورود/اعمال کد تخفیف در صفحه تأیید خرید"""
+    plan_key: str
+
+
+class DiscountRemoveCallback(CallbackData, prefix="disc_remove"):
+    """حذف کد تخفیف اعمال‌شده پیش از پرداخت"""
+    plan_key: str
+
+
+class DiscountBackCallback(CallbackData, prefix="disc_back"):
+    """بازگشت از مرحله ورود کد تخفیف به صفحه تأیید خرید"""
+    plan_key: str
+
+
+class BroadcastAudienceCallback(CallbackData, prefix="bc_aud"):
+    """انتخاب دسته گیرندگان پیام همگانی در ربات (فقط ادمین)"""
+    audience: str
+
+
+class BroadcastConfirmCallback(CallbackData, prefix="bc_ok"):
+    """تأیید یا انصراف از ارسال پیام همگانی در ربات (فقط ادمین)"""
+    action: str

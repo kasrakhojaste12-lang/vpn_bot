@@ -12,11 +12,12 @@ from aiogram.types import CallbackQuery, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 import database as db
-from config import ADMIN_IDS, CARD_NUMBER, CARD_HOLDER_NAME, format_toman
+import menu_service
+from config import ADMIN_IDS, format_toman
 from callback_data import ChargeDecisionCallback
-from keyboards.main_menu import get_back_to_menu_kb
-from keyboards.admin_kb import get_charge_decision_kb
-from states import WalletStates, AdminApproveStates
+from handlers.dynamic_handlers import render_legacy_menu_view
+from keyboards.admin_kb import get_charge_decision_kb, get_charge_reject_reason_kb
+from states import WalletStates, AdminApproveStates, AdminRejectStates
 from filters import IsAdmin
 import services
 
@@ -26,17 +27,11 @@ router = Router(name="wallet_handlers")
 # ===================== نمایش کیف پول =====================
 
 @router.callback_query(F.data == "menu_wallet")
-async def cb_wallet_menu(callback: CallbackQuery):
-    user = await db.get_user(callback.from_user.id)
-    balance = user["wallet_balance"] if user else 0
-
-    builder = InlineKeyboardBuilder()
-    builder.button(text="💳 شارژ کیف پول", callback_data="start_charge")
-    builder.button(text="🔙 بازگشت", callback_data="back_to_main")
-    builder.adjust(1)
-
-    text = f"💰 موجودی فعلی کیف پول شما:\n\n{format_toman(balance)}"
-    await callback.message.edit_text(text, reply_markup=builder.as_markup())
+async def cb_wallet_menu(callback: CallbackQuery, bot: Bot):
+    # مسیر قدیمی (دکمه‌های پیام‌های قبلی)؛ نمای زیرمنوی داینامیک کیف پول از دیتابیس
+    first_name = callback.from_user.first_name or ""
+    text, markup = await render_legacy_menu_view("menu_wallet", first_name, callback.from_user.id, bot)
+    await callback.message.edit_text(text, reply_markup=markup)
     await callback.answer()
 
 
@@ -44,13 +39,8 @@ async def cb_wallet_menu(callback: CallbackQuery):
 
 @router.callback_query(F.data == "start_charge")
 async def cb_start_charge(callback: CallbackQuery, state: FSMContext):
-    text = (
-        "💳 اطلاعات کارت جهت واریز:\n\n"
-        f"شماره کارت: <code>{CARD_NUMBER}</code>\n"
-        f"به نام: {CARD_HOLDER_NAME}\n\n"
-        "پس از واریز مبلغ دلخواه، لطفاً عکس فیش/رسید واریزی را همین‌جا ارسال کنید. 📸"
-    )
-    await callback.message.edit_text(text, reply_markup=get_back_to_menu_kb())
+    text = await menu_service.text("charge_info_text")
+    await callback.message.edit_text(text, reply_markup=await menu_service.back_to_main_markup())
     await state.set_state(WalletStates.waiting_receipt)
     await callback.answer()
 
@@ -69,7 +59,7 @@ async def process_receipt_photo(message: Message, state: FSMContext, bot: Bot):
         receipt_photo_id=photo_id,
     )
 
-    await message.answer("✅ فیش شما دریافت شد و برای بررسی به پشتیبانی ارسال گردید.\nلطفاً منتظر تایید بمانید.")
+    await message.answer(await menu_service.text("charge_received_text"))
     await state.clear()
 
     username = f"@{message.from_user.username}" if message.from_user.username else "ندارد"
@@ -92,21 +82,80 @@ async def process_receipt_photo(message: Message, state: FSMContext, bot: Bot):
 @router.message(WalletStates.waiting_receipt)
 async def process_receipt_invalid(message: Message):
     """اگر کاربر به‌جای عکس، متن ارسال کند"""
-    await message.answer("لطفاً فقط عکس فیش واریزی را ارسال کنید. 📸")
+    await message.answer(await menu_service.text("charge_invalid_receipt_text"))
 
 
 # ===================== تصمیم ادمین روی فیش (تایید/رد) =====================
 
 @router.callback_query(ChargeDecisionCallback.filter(F.action == "reject"), IsAdmin())
-async def cb_reject_charge(callback: CallbackQuery, callback_data: ChargeDecisionCallback, bot: Bot):
+async def cb_reject_charge(callback: CallbackQuery, callback_data: ChargeDecisionCallback,
+                           state: FSMContext):
+    tx = await db.get_transaction(callback_data.tx_id)
+    if not tx or tx["type"] != "charge":
+        await callback.answer("تراکنش یافت نشد.", show_alert=True)
+        return
+    if tx["status"] != "pending":
+        await callback.answer("این تراکنش قبلاً پردازش شده است.", show_alert=True)
+        return
+    await state.update_data(tx_id=callback_data.tx_id)
+    await state.set_state(AdminRejectStates.waiting_reason)
+    prompt = await menu_service.text("charge_reject_reason_prompt_text")
+    skip_label = await menu_service.get_template("btn_charge_reject_skip")
+    await callback.message.answer(
+        prompt,
+        reply_markup=get_charge_reject_reason_kb(callback_data.tx_id, skip_label),
+    )
+    await callback.answer()
+
+
+@router.callback_query(ChargeDecisionCallback.filter(F.action == "reject_skip"), IsAdmin())
+async def cb_reject_charge_skip(callback: CallbackQuery, callback_data: ChargeDecisionCallback,
+                                bot: Bot, state: FSMContext):
     try:
-        await services.reject_charge(bot, callback_data.tx_id)
+        await services.reject_charge(bot, callback_data.tx_id, reason=None)
     except services.ServiceError as e:
         await callback.answer(str(e), show_alert=True)
         return
-
-    await callback.message.edit_caption(caption=(callback.message.caption or "") + "\n\n❌ این فیش رد شد.")
+    await state.clear()
+    try:
+        if getattr(callback.message, "caption", None):
+            await callback.message.edit_caption(
+                caption=(callback.message.caption or "") + "\n\n❌ این فیش رد شد."
+            )
+        elif callback.message is not None:
+            await callback.message.edit_text("❌ این فیش بدون ذکر دلیل رد شد و به کاربر اطلاع داده شد.")
+    except Exception:
+        pass
     await callback.answer("رد شد.")
+
+
+@router.message(AdminRejectStates.waiting_reason, F.text)
+async def process_reject_charge_reason(message: Message, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    tx_id = data.get("tx_id")
+    await state.clear()
+    if not tx_id:
+        await message.answer("❌ تراکنش مشخص نیست.")
+        return
+    raw = (message.text or "").strip()
+    if raw.startswith("/") or raw in ("-", "skip", "بدون دلیل"):
+        reason = None
+    else:
+        reason = raw[:300] or None
+    try:
+        await services.reject_charge(bot, int(tx_id), reason=reason)
+    except services.ServiceError as e:
+        await message.answer(f"❌ {e}")
+        return
+    if reason:
+        await message.answer("✅ فیش رد شد و دلیل برای کاربر ارسال شد.")
+    else:
+        await message.answer("✅ فیش بدون ذکر دلیل رد شد و به کاربر اطلاع داده شد.")
+
+
+@router.message(AdminRejectStates.waiting_reason)
+async def process_reject_charge_reason_invalid(message: Message):
+    await message.answer(await menu_service.text("charge_reject_reason_prompt_text"))
 
 
 @router.callback_query(ChargeDecisionCallback.filter(F.action == "approve"), IsAdmin())

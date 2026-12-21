@@ -8,23 +8,80 @@
 - پشتیبانی
 - دعوت دوستان (بونوس)
 """
+import html
+import logging
+from datetime import datetime, timezone
+
 from aiogram import Router, F, Bot
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.types import Message, CallbackQuery
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+import config
 import database as db
+import menu_service
 from config import (
-    ADMIN_IDS, SUPPORT_USERNAME, TUTORIAL_LINK, PLANS,
-    REFERRAL_BONUS_COUNT, REFERRAL_BONUS_DESCRIPTION, format_toman
+    ADMIN_IDS, REFERRAL_BONUS_COUNT, REFERRAL_BONUS_DESCRIPTION, format_toman
 )
-from keyboards.main_menu import get_main_menu_text, get_main_menu_kb, get_back_to_menu_kb
+from defaults import NEW_USER_NOTIFY_SETTING_KEY
+from handlers.dynamic_handlers import render_dynamic_item, render_support_view
 from keyboards.admin_kb import get_referral_send_config_kb
+
+logger = logging.getLogger(__name__)
 
 router = Router(name="user_handlers")
 
 
 # ===================== /start (با پشتیبانی از لینک دعوت) =====================
+
+def _format_join_time(raw) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        dt = datetime.strptime(text[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        return dt.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    except (ValueError, OSError, OverflowError):
+        return text
+
+
+async def _notify_admins_new_user(message: Message, bot: Bot, user: dict) -> None:
+    """اعلان کاربر جدید به همه ادمین‌ها؛ هر خطا فقط لاگ می‌شود تا /start خراب نشود."""
+    try:
+        if not await db.get_bool_setting(NEW_USER_NOTIFY_SETTING_KEY, True):
+            return
+        tg_user = message.from_user
+        telegram_id = int(user["telegram_id"])
+        first_name = (getattr(tg_user, "first_name", None) or user.get("first_name") or "").strip()
+        last_name = (getattr(tg_user, "last_name", None) or "").strip()
+        full_name_raw = " ".join(part for part in (first_name, last_name) if part).strip() or "کاربر"
+        full_name_escaped = html.escape(full_name_raw)
+        user_mention = f'<a href="tg://user?id={telegram_id}">{full_name_escaped}</a>'
+        username = getattr(tg_user, "username", None) or user.get("username")
+        username_text = f"@{html.escape(str(username))}" if username else "ندارد"
+        join_time = _format_join_time(user.get("created_at"))
+        user_count = await db.get_user_count()
+        text = await menu_service.text(
+            "admin_new_user_notify_text",
+            user_mention=user_mention,
+            telegram_id=str(telegram_id),
+            username=username_text,
+            full_name=full_name_escaped,
+            join_time=join_time,
+            user_count=str(user_count),
+        )
+        admin_ids = getattr(config, "ADMIN_IDS", None) or ADMIN_IDS or []
+        for admin_id in list(admin_ids):
+            try:
+                await bot.send_message(int(admin_id), text)
+            except Exception as exc:
+                logger.warning(
+                    "ارسال اعلان کاربر جدید به ادمین %s ناموفق بود: %s",
+                    admin_id, type(exc).__name__,
+                )
+    except Exception:
+        logger.exception("خطا در اعلان کاربر جدید به ادمین‌ها (نادیده گرفته شد)")
+
 
 @router.message(CommandStart())
 async def cmd_start(message: Message, bot: Bot):
@@ -43,19 +100,20 @@ async def cmd_start(message: Message, bot: Bot):
         except ValueError:
             referred_by = None
 
-    user = await db.get_user(telegram_id)
-    is_new_user = user is None
-
-    user = await db.get_or_create_user(
+    # ثبت اتمیک کاربر؛ is_new_user فقط برای /start اولین‌بار True است
+    user, is_new_user = await db.register_new_user(
         telegram_id=telegram_id,
         username=username,
         first_name=first_name,
-        referred_by=referred_by if is_new_user else None,
+        referred_by=referred_by,
     )
 
     if user["is_banned"]:
-        await message.answer("⛔️ دسترسی شما به ربات مسدود شده است.")
+        await message.answer(await menu_service.text("error_banned_text"))
         return
+
+    if is_new_user:
+        await _notify_admins_new_user(message, bot, user)
 
     # اگر کاربر جدید بود و از طریق دعوت آمده، شمارنده دعوت‌کننده را افزایش بده
     if is_new_user and referred_by:
@@ -75,9 +133,18 @@ async def cmd_start(message: Message, bot: Bot):
                 )
                 await db.reset_invite_count(referred_by)
 
+    menu_text, menu_kb = await menu_service.main_menu_view(first_name)
+    await message.answer(menu_text, reply_markup=menu_kb)
+
+
+# ===================== راهنما (/help) =====================
+
+@router.message(Command("help"))
+async def cmd_help(message: Message):
+    _menu_text, menu_kb = await menu_service.main_menu_view(message.from_user.first_name or "")
     await message.answer(
-        get_main_menu_text(first_name),
-        reply_markup=get_main_menu_kb(),
+        await menu_service.text("help_text", first_name=menu_service.safe_first_name(message.from_user.first_name)),
+        reply_markup=menu_kb,
     )
 
 
@@ -85,77 +152,76 @@ async def cmd_start(message: Message, bot: Bot):
 
 @router.callback_query(F.data == "back_to_main")
 async def cb_back_to_main(callback: CallbackQuery):
-    await callback.message.edit_text(
-        get_main_menu_text(callback.from_user.first_name or ""),
-        reply_markup=get_main_menu_kb(),
-    )
+    menu_text, menu_kb = await menu_service.main_menu_view(callback.from_user.first_name or "")
+    await callback.message.edit_text(menu_text, reply_markup=menu_kb)
     await callback.answer()
 
 
 # ===================== سرویس‌های من =====================
 
+async def build_my_services_message(user_id: int) -> str:
+    """متن «سرویس‌های من»؛ مشترک بین دکمه منو و دستور /services"""
+    import provisioning
+    try:
+        return await provisioning.build_my_services_text(user_id)
+    except Exception:
+        # fallback: اطلاعات قدیمی ذخیره‌شده در دیتابیس
+        purchases = await db.get_user_purchases(user_id)
+        if not purchases:
+            return await menu_service.text("my_services_empty_text")
+        lines = [await menu_service.text("my_services_header")]
+        for p in purchases:
+            plan = await db.get_plan(p["plan_key"])
+            title = plan.get("title", p["plan_key"]) if plan else p["plan_key"]
+            lines.append(f"• {title} - {format_toman(p['amount'])} - تاریخ: {p['created_at'][:10]}")
+        return "\n".join(lines)
+
+
 @router.callback_query(F.data == "menu_my_services")
 async def cb_my_services(callback: CallbackQuery):
-    purchases = await db.get_user_purchases(callback.from_user.id)
-
-    if not purchases:
-        text = "📦 شما در حال حاضر هیچ سرویس فعالی ندارید.\n\nبرای خرید از دکمه «خرید سرویس» استفاده کنید."
-    else:
-        lines = ["📦 سرویس‌های فعال شما:\n"]
-        for p in purchases:
-            plan = PLANS.get(p["plan_key"], {})
-            title = plan.get("title", p["plan_key"])
-            lines.append(f"• {title} - {format_toman(p['amount'])} - تاریخ: {p['created_at'][:10]}")
-        text = "\n".join(lines)
-
-    await callback.message.edit_text(text, reply_markup=get_back_to_menu_kb())
+    text = await build_my_services_message(callback.from_user.id)
+    await callback.message.edit_text(text, reply_markup=await menu_service.back_to_main_markup())
     await callback.answer()
 
 
-# ===================== آموزش اتصال =====================
+# ===================== آموزش اتصال (مسیر قدیمی) =====================
 
 @router.callback_query(F.data == "menu_tutorial")
 async def cb_tutorial(callback: CallbackQuery):
-    text = (
-        "🎓 آموزش نصب و اتصال:\n\n"
-        f"لطفاً برای مشاهده آموزش کامل نصب اپلیکیشن و اتصال به سرویس، به لینک زیر مراجعه کنید:\n"
-        f"{TUTORIAL_LINK}"
-    )
-    await callback.message.edit_text(text, reply_markup=get_back_to_menu_kb())
+    # مسیر قدیمی (دکمه‌های پیام‌های قبلی)؛ متن از جدول متن‌های ربات خوانده می‌شود
+    text = await menu_service.text("tutorial_text")
+    await callback.message.edit_text(text, reply_markup=await menu_service.back_to_main_markup())
     await callback.answer()
 
 
-# ===================== پشتیبانی =====================
+# ===================== پشتیبانی (مسیر قدیمی) =====================
 
 @router.callback_query(F.data == "menu_support")
-async def cb_support(callback: CallbackQuery):
-    text = (
-        "🆘 پشتیبانی\n\n"
-        f"در صورت بروز هرگونه مشکل، از طریق آیدی زیر با پشتیبانی در ارتباط باشید:\n"
-        f"{SUPPORT_USERNAME}"
-    )
-    await callback.message.edit_text(text, reply_markup=get_back_to_menu_kb())
+async def cb_support(callback: CallbackQuery, bot: Bot):
+    # مسیر قدیمی (دکمه‌های پیام‌های قبلی)؛ همان نمای گزینه «پشتیبانی» منوی اصلی
+    text, markup = await render_support_view(callback.from_user.first_name or "", callback.from_user.id, bot)
+    await callback.message.edit_text(text, reply_markup=markup)
     await callback.answer()
 
 
-# ===================== دعوت دوستان (بونوس) =====================
+# ===================== دعوت دوستان (مسیر قدیمی) =====================
 
 @router.callback_query(F.data == "menu_invite")
 async def cb_invite(callback: CallbackQuery, bot: Bot):
-    telegram_id = callback.from_user.id
-    user = await db.get_user(telegram_id)
-    bot_info = await bot.get_me()
-
-    invite_link = f"https://t.me/{bot_info.username}?start=ref_{telegram_id}"
-    current_count = user["invite_count"] if user else 0
-    remaining = max(REFERRAL_BONUS_COUNT - current_count, 0)
-
-    text = (
-        "🎁 دعوت دوستان و دریافت بونوس\n\n"
-        f"لینک اختصاصی شما:\n{invite_link}\n\n"
-        f"تعداد دعوت موفق شما: {current_count}\n"
-        f"با دعوت {REFERRAL_BONUS_COUNT} نفر، جایزه «{REFERRAL_BONUS_DESCRIPTION}» دریافت می‌کنید.\n"
-        f"تعداد باقی‌مانده تا دریافت جایزه: {remaining}"
-    )
-    await callback.message.edit_text(text, reply_markup=get_back_to_menu_kb())
+    # مسیر قدیمی (دکمه‌های پیام‌های قبلی)؛ گزینه داینامیک «دعوت دوستان» را رندر می‌کند
+    first_name = callback.from_user.first_name or ""
+    item = await db.get_menu_item_by_legacy_key("menu_invite")
+    view = None
+    if item and item["is_active"]:
+        view = await render_dynamic_item(item, first_name, callback.from_user.id, bot)
+    if view is None:
+        extra = await menu_service.user_context(callback.from_user.id, bot)
+        text = menu_service.render(
+            menu_service.default_text("invite_text"),
+            first_name=menu_service.safe_first_name(first_name),
+            **extra,
+        )
+        view = (text, await menu_service.back_to_main_markup())
+    text, markup = view
+    await callback.message.edit_text(text, reply_markup=markup)
     await callback.answer()

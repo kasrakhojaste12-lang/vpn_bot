@@ -109,6 +109,7 @@
       <div class="card">
         <h2>🛒 انتخاب پلن</h2>
         <div id="plans"></div>
+        <input id="discount-code" type="text" dir="ltr" autocomplete="off" placeholder="کد تخفیف (اختیاری)">
         <button id="buy-btn" disabled>خرید از کیف پول</button>
         <p class="muted" style="margin:8px 0 0">مبلغ از موجودی کیف پول کسر می‌شود. در صورت کمبود موجودی، ابتدا شارژ کنید.</p>
       </div>
@@ -273,7 +274,7 @@
       <div class="plan ${selectedPlan === p.key ? "selected" : ""}" data-key="${esc(p.key)}">
         <div>
           <div>${esc(p.title)}</div>
-          <div class="muted">${p.type === "unlimited" ? "نامحدود" : "حجمی"}</div>
+          <div class="muted">${p.type === "unlimited" ? "نامحدود" : "حجمی"}${p.duration_days ? " · " + esc(p.duration_days) + " روزه" : " · بدون انقضا"}</div>
         </div>
         <div class="price">${esc(p.price_text)}</div>
       </div>`).join("");
@@ -286,14 +287,19 @@
   async function buySelected() {
     if (!selectedPlan) return;
     const plan = plansCache.find(p => p.key === selectedPlan);
-    const ok = await confirmDialog(`خرید ${plan.title} به مبلغ ${plan.price_text} از کیف پول؟`);
+    const codeInput = document.getElementById("discount-code");
+    const discountCode = codeInput ? codeInput.value.trim() : "";
+    const ok = await confirmDialog(`خرید ${plan.title} به مبلغ ${plan.price_text} از کیف پول؟` + (discountCode ? `\nکد تخفیف: ${discountCode}` : ""));
     if (!ok) return;
     const btn = document.getElementById("buy-btn");
     btn.disabled = true;
     try {
-      const r = await api("/api/buy", { body: { plan_key: selectedPlan } });
-      toast(`✅ سفارش ثبت شد (شماره ${r.tx_id}). پس از بررسی، کانفیگ در ربات ارسال می‌شود.`);
-      selectedPlan = null; renderPlans(); await refreshMe();
+      const body = { plan_key: selectedPlan };
+      if (discountCode) body.discount_code = discountCode;
+      const r = await api("/api/buy", { body });
+      toast(`✅ سفارش ثبت شد (شماره ${r.tx_id})${r.amount_text ? " — مبلغ پرداختی: " + r.amount_text : ""}. پس از بررسی، کانفیگ در ربات ارسال می‌شود.`);
+      selectedPlan = null; if (codeInput) codeInput.value = "";
+      renderPlans(); await refreshMe();
     } catch (e) {
       alertMsg(errText(e));
     } finally {
@@ -337,7 +343,8 @@
     const statusMap = {
       pending: ["در انتظار بررسی", "wait"], approved: ["تایید شد", "ok"],
       rejected: ["رد شد", "bad"], awaiting_delivery: ["در انتظار کانفیگ", "wait"],
-      delivered: ["تحویل شد", "ok"],
+      delivered: ["تحویل شد", "ok"], provisioned: ["تحویل شد", "ok"],
+      failed: ["خطا در ساخت کانفیگ — در حال بررسی", "wait"],
     };
     const typeMap = { charge: "شارژ", purchase: "خرید" };
     document.getElementById("transactions").innerHTML = transactions.length
@@ -411,6 +418,7 @@
              <button class="secondary" data-receipt="${it.id}">📷 فیش</button>
              <button class="secondary" data-reject="${it.id}">❌ رد</button>
            </div>
+           <input type="text" maxlength="300" placeholder="دلیل رد (اختیاری)" data-reason-for="${it.id}" style="margin-top:8px">
            <input type="number" inputmode="numeric" placeholder="مبلغ فیش (تومان)" data-amount-for="${it.id}" style="margin-top:8px">
            <button data-approve="${it.id}">✅ تایید و شارژ</button>`
         : `<textarea placeholder="متن کانفیگ را وارد کنید" data-config-for="${it.id}"></textarea>
@@ -424,8 +432,11 @@
 
     box.querySelectorAll("[data-receipt]").forEach(b => b.addEventListener("click", () => showReceipt(b.dataset.receipt)));
     box.querySelectorAll("[data-reject]").forEach(b => b.addEventListener("click", async () => {
-      if (!(await confirmDialog("این فیش رد شود؟"))) return;
-      try { await api("/api/admin/reject", { body: { tx_id: Number(b.dataset.reject) } }); toast("رد شد."); loadAdmin(); }
+      const id = b.dataset.reject;
+      const reasonEl = box.querySelector(`[data-reason-for="${id}"]`);
+      const reason = reasonEl ? reasonEl.value.trim() : "";
+      if (!(await confirmDialog("این فیش رد شود؟" + (reason ? " (با ذکر دلیل برای کاربر)" : "")))) return;
+      try { await api("/api/admin/reject", { body: { tx_id: Number(id), reason } }); toast("رد شد."); loadAdmin(); }
       catch (e) { alertMsg(errText(e)); }
     }));
     box.querySelectorAll("[data-approve]").forEach(b => b.addEventListener("click", async () => {

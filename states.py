@@ -15,9 +15,19 @@ class AdminApproveStates(StatesGroup):
     waiting_amount = State()    # ادمین باید مبلغ فیش را وارد کند
 
 
+class AdminRejectStates(StatesGroup):
+    """جریان رد شارژ توسط ادمین (دلیل اختیاری)"""
+    waiting_reason = State()    # ادمین می‌تواند دلیل رد را وارد کند یا بدون دلیل رد کند
+
+
 class AdminConfigStates(StatesGroup):
     """جریان ارسال کانفیگ توسط ادمین پس از خرید کاربر"""
     waiting_config_text = State()   # ادمین متن کانفیگ را وارد می‌کند
+
+
+class AdminRefundStates(StatesGroup):
+    """جریان «عدم ارسال و بازگشت وجه به کیف پول» توسط ادمین"""
+    waiting_reason = State()        # ادمین دلیل اختیاری بازگشت وجه را می‌نویسد
 
 
 class AdminWalletManageStates(StatesGroup):
@@ -26,9 +36,16 @@ class AdminWalletManageStates(StatesGroup):
     waiting_amount = State()
 
 
+class PurchaseStates(StatesGroup):
+    """جریان خرید: صفحه تأیید و ورود کد تخفیف"""
+    confirm = State()               # روی صفحه تأیید خرید؛ پذیرش متن به‌عنوان کد تخفیف
+    waiting_discount_code = State() # پس از زدن دکمه کد تخفیف، منتظر متن کد
+
+
 class BroadcastStates(StatesGroup):
-    """جریان ارسال پیام همگانی"""
-    waiting_content = State()   # متن یا عکس برای ارسال به همه کاربران
+    """جریان ارسال پیام همگانی (فقط ادمین)"""
+    waiting_content = State()    # دریافت متن یا عکس پیام
+    waiting_confirm = State()    # پیش‌نمایش نمایش داده شده، منتظر تأیید/انصراف
 
 
 class AdminBanStates(StatesGroup):

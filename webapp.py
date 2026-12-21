@@ -18,10 +18,12 @@ from urllib.parse import parse_qsl
 from aiogram import Bot
 from aiohttp import web
 
+import config
 import database as db
 import services
+from admin_panel.routes import admin_middleware, register_admin_routes
 from config import (
-    ADMIN_IDS, BOT_TOKEN, PLANS,
+    ADMIN_IDS, BOT_TOKEN,
     REFERRAL_BONUS_COUNT, REFERRAL_BONUS_DESCRIPTION,
     CARD_NUMBER, CARD_HOLDER_NAME, SUPPORT_USERNAME, CHANNEL_LINK, TUTORIAL_LINK,
     format_toman,
@@ -132,22 +134,23 @@ async def api_me(request: web.Request):
 
 
 async def api_plans(request: web.Request):
-    plans = [
+    plans = await db.get_all_plans()
+    items = [
         {"key": k, **v, "price_text": format_toman(v["price"])}
-        for k, v in PLANS.items()
+        for k, v in plans.items()
     ]
-    return web.json_response({"plans": plans})
+    return web.json_response({"plans": items})
 
 
 async def api_services(request: web.Request):
     purchases = await db.get_user_purchases(request["tg_id"])
     items = []
     for p in purchases:
-        plan = PLANS.get(p["plan_key"], {})
+        plan = await db.get_plan(p["plan_key"])
         items.append({
             "id": p["id"],
             "plan_key": p["plan_key"],
-            "title": plan.get("title", p["plan_key"]),
+            "title": plan.get("title", p["plan_key"]) if plan else p["plan_key"],
             "amount_text": format_toman(p["amount"]),
             "created_at": p["created_at"][:10],
         })
@@ -158,13 +161,13 @@ async def api_transactions(request: web.Request):
     txs = await db.get_user_transactions(request["tg_id"])
     items = []
     for t in txs:
-        plan = PLANS.get(t.get("plan_key") or "", {})
+        plan = await db.get_plan(t["plan_key"]) if t.get("plan_key") else None
         items.append({
             "id": t["id"],
             "type": t["type"],
             "status": t["status"],
             "amount_text": format_toman(t["amount"]) if t["amount"] else "—",
-            "title": plan.get("title", ""),
+            "title": plan.get("title", "") if plan else "",
             "created_at": t["created_at"][:16],
         })
     return web.json_response({"transactions": items})
@@ -172,18 +175,45 @@ async def api_transactions(request: web.Request):
 
 async def api_buy(request: web.Request):
     body = await read_json(request)
+    plan_key = str(body.get("plan_key", ""))
+    discount = None
+    raw_code = str(body.get("discount_code") or "").strip()
+    if raw_code:
+        import discounts
+        plan = await db.get_plan(plan_key)
+        if not plan:
+            return service_error(services.ServiceError("پلن یافت نشد."))
+        applied = await discounts.apply_discount(request["tg_id"], raw_code, plan)
+        if not applied.get("ok"):
+            msg = await discounts.error_message(applied.get("error") or "not_found")
+            return web.json_response({"error": msg, "code": applied.get("error")}, status=400)
+        discount = applied["discount"]
     try:
         tx_id = await services.buy_plan(
-            request.app["bot"], request["tg_id"], str(body.get("plan_key", "")),
-            request["tg_user"].get("username"),
+            request.app["bot"], request["tg_id"], plan_key,
+            request["tg_user"].get("username"), discount=discount,
         )
     except services.InsufficientBalance as e:
+        if discount:
+            await db.release_discount_redemption(int(discount["redemption_id"]), request["tg_id"])
         return web.json_response(
             {"error": "insufficient_balance", "balance_text": format_toman(e.balance)}, status=402
         )
+    except services.DiscountError as e:
+        import discounts
+        msg = await discounts.error_message(e.error_code)
+        return web.json_response({"error": msg, "code": e.error_code}, status=400)
     except services.ServiceError as e:
+        if discount:
+            await db.release_discount_redemption(int(discount["redemption_id"]), request["tg_id"])
         return service_error(e)
-    return web.json_response({"ok": True, "tx_id": tx_id})
+    tx = await db.get_transaction(tx_id)
+    return web.json_response({
+        "ok": True,
+        "tx_id": tx_id,
+        "amount": int(tx["amount"]) if tx else 0,
+        "amount_text": format_toman(int(tx["amount"])) if tx else "",
+    })
 
 
 async def api_renew(request: web.Request):
@@ -269,10 +299,10 @@ async def api_admin_pending(request: web.Request):
             "has_receipt": bool(c["receipt_photo_id"]),
         })
     for p in purchases:
-        plan = PLANS.get(p["plan_key"] or "", {})
+        plan = await db.get_plan(p["plan_key"]) if p.get("plan_key") else None
         items.append({
             "id": p["id"], "kind": "purchase", "user_id": p["user_id"],
-            "title": plan.get("title", p["plan_key"]),
+            "title": plan.get("title", p["plan_key"]) if plan else (p["plan_key"] or ""),
             "amount_text": format_toman(p["amount"]),
             "created_at": p["created_at"][:16],
         })
@@ -311,8 +341,10 @@ async def api_admin_approve(request: web.Request):
 async def api_admin_reject(request: web.Request):
     require_admin(request)
     body = await read_json(request)
+    reason_raw = body.get("reason")
+    reason = str(reason_raw).strip()[:300] if isinstance(reason_raw, str) and reason_raw.strip() else None
     try:
-        await services.reject_charge(request.app["bot"], int(body.get("tx_id", 0)))
+        await services.reject_charge(request.app["bot"], int(body.get("tx_id", 0)), reason=reason)
     except services.ServiceError as e:
         return service_error(e)
     return web.json_response({"ok": True})
@@ -340,8 +372,12 @@ async def api_admin_stats(request: web.Request):
 # ===================== راه‌اندازی =====================
 
 def create_app(bot: Bot) -> web.Application:
+    admin_enabled = bool(getattr(config, "ADMIN_PANEL_ENABLED", True))
+    middlewares = [auth_middleware]
+    if admin_enabled:
+        middlewares.append(admin_middleware)
     app = web.Application(
-        middlewares=[auth_middleware],
+        middlewares=middlewares,
         client_max_size=MAX_RECEIPT_BYTES + 1024 * 1024,
     )
     app["bot"] = bot
@@ -366,6 +402,10 @@ def create_app(bot: Bot) -> web.Application:
     app.router.add_get("/api/admin/stats", api_admin_stats)
 
     app.router.add_static("/static/", STATIC_DIR, show_index=False)
+
+    # پنل مدیریت وب (روی همین سرور، مسیر /admin)
+    if admin_enabled:
+        register_admin_routes(app)
     return app
 
 
@@ -375,5 +415,6 @@ async def start_webapp(bot: Bot, host: str, port: int) -> web.AppRunner:
     await runner.setup()
     site = web.TCPSite(runner, host, port)
     await site.start()
-    logging.info("🌐 Mini App روی http://%s:%s در حال اجراست", host, port)
+    logging.info("🌐 سرور وب روی http://%s:%s در حال اجراست", host, port)
+    logging.info("🛠 پنل مدیریت: http://%s:%s/admin/", host, port)
     return runner

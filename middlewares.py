@@ -8,6 +8,7 @@ from aiogram import BaseMiddleware
 from aiogram.types import TelegramObject, Message, CallbackQuery
 
 import database as db
+import menu_service
 from config import ADMIN_IDS
 
 
@@ -25,10 +26,11 @@ class BanCheckMiddleware(BaseMiddleware):
         if user and user.id not in ADMIN_IDS:
             db_user = await db.get_user(user.id)
             if db_user and db_user["is_banned"]:
+                banned_text = await menu_service.text("error_banned_text")
                 if isinstance(event, CallbackQuery):
-                    await event.answer("⛔️ دسترسی شما مسدود شده است.", show_alert=True)
+                    await event.answer(banned_text, show_alert=True)
                 elif isinstance(event, Message):
-                    await event.answer("⛔️ دسترسی شما به ربات مسدود شده است.")
+                    await event.answer(banned_text)
                 return  # هندلر بعدی اجرا نمی‌شود
 
         return await handler(event, data)

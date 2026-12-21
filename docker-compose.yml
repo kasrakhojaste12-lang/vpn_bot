@@ -4,8 +4,17 @@ services:
     image: vpn_bot:latest
     container_name: vpn_bot
     restart: unless-stopped
+    # همه متغیرها (BOT_TOKEN، ADMIN_PANEL_* و ...) از فایل .env کنار docker-compose خوانده می‌شوند
+    env_file:
+      - .env
     environment:
       DB_NAME: /data/vpnbot.db
+      # داخل کانتینر باید روی 0.0.0.0 گوش دهد تا از پورت‌مپینگ در دسترس باشد؛
+      # روی هاست فقط روی 127.0.0.1 منتشر می‌شود (پشت Reverse Proxy با HTTPS).
+      WEBAPP_HOST: 0.0.0.0
+      WEBAPP_PORT: "8080"
+    ports:
+      - "127.0.0.1:8080:8080"
     volumes:
       - ./data:/data
     logging:

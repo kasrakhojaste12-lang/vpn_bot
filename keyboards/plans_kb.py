@@ -5,11 +5,12 @@
 from aiogram.types import InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from config import PLANS, format_toman
+import database as db
+from config import format_toman
 from callback_data import PlanCallback, ConfirmPurchaseCallback, ServiceCategoryCallback
 
 
-def get_service_categories_kb() -> InlineKeyboardMarkup:
+async def get_service_categories_kb() -> InlineKeyboardMarkup:
     """دسته‌بندی‌های سرویس در منوی خرید"""
     builder = InlineKeyboardBuilder()
     builder.button(text="نامگذاری", callback_data=ServiceCategoryCallback(category="unlimited").pack())
@@ -20,29 +21,31 @@ def get_service_categories_kb() -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
-def get_category_plans_kb(category: str) -> InlineKeyboardMarkup:
-    """لیست پلن‌های یک دسته‌بندی خاص (حجمی / نامگذاری / پیشنهاد ویژه)"""
+async def get_plans_kb() -> InlineKeyboardMarkup:
+    """لیست همه پلن‌ها به تفکیک حجمی / نامحدود (قیمت‌ها از دیتابیس خوانده می‌شوند)"""
+    plans = await db.get_all_plans()
     builder = InlineKeyboardBuilder()
 
-    for key, plan in PLANS.items():
+    for key, plan in plans.items():
+        text = f"{plan['title']} - {format_toman(plan['price'])}"
+        builder.button(text=text, callback_data=PlanCallback(key=key).pack())
+
+    builder.button(text="🔙 بازگشت", callback_data="back_to_main")
+    builder.adjust(1)  # هر پلن در یک ردیف جدا
+    return builder.as_markup()
+
+
+async def get_category_plans_kb(category: str) -> InlineKeyboardMarkup:
+    """لیست پلن‌های یک دسته‌بندی خاص (حجمی / نامگذاری / پیشنهاد ویژه)"""
+    plans = await db.get_all_plans()
+    builder = InlineKeyboardBuilder()
+
+    for key, plan in plans.items():
         if category == "special" or plan.get("type") == category:
             text = f"{plan['title']} - {format_toman(plan['price'])}"
             builder.button(text=text, callback_data=PlanCallback(key=key).pack())
 
     builder.button(text="🔙 بازگشت", callback_data="menu_buy")
-    builder.adjust(1)  # هر پلن در یک ردیف جدا
-    return builder.as_markup()
-
-
-def get_plans_kb() -> InlineKeyboardMarkup:
-    """لیست همه پلن‌ها به تفکیک حجمی / نامحدود"""
-    builder = InlineKeyboardBuilder()
-
-    for key, plan in PLANS.items():
-        text = f"{plan['title']} - {format_toman(plan['price'])}"
-        builder.button(text=text, callback_data=PlanCallback(key=key).pack())
-
-    builder.button(text="🔙 بازگشت", callback_data="back_to_main")
     builder.adjust(1)  # هر پلن در یک ردیف جدا
     return builder.as_markup()
 

@@ -10,13 +10,22 @@ from callback_data import (
     SendConfigCallback,
     AdminWalletActionCallback,
     ReferralSendConfigCallback,
+    ApprovePurchaseCallback,
+    RetryProvisioningCallback,
+    RefundPurchaseCallback,
+    RefundDecisionCallback,
 )
 
 
-def get_admin_panel_kb() -> InlineKeyboardMarkup:
+def get_admin_panel_kb(broadcast_label: str = "📢 ارسال پیام همگانی",
+                       auto_approve_label: str | None = None) -> InlineKeyboardMarkup:
     """منوی اصلی پنل ادمین"""
     builder = InlineKeyboardBuilder()
-    builder.button(text="📢 ارسال پیام همگانی", callback_data="admin_broadcast")
+    builder.button(text=broadcast_label or "📢 ارسال پیام همگانی", callback_data="admin_broadcast")
+    builder.button(
+        text=auto_approve_label or "⚙️ حالت تایید خودکار",
+        callback_data="admin_toggle_auto_approve",
+    )
     builder.button(text="💳 مدیریت دستی کیف پول", callback_data="admin_wallet_manage")
     builder.button(text="🚫 بن کاربر", callback_data="admin_ban")
     builder.button(text="✅ آنبن کاربر", callback_data="admin_unban")
@@ -40,12 +49,76 @@ def get_charge_decision_kb(tx_id: int) -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
-def get_send_config_kb(tx_id: int) -> InlineKeyboardMarkup:
-    """دکمه ارسال کانفیگ - زیر نوتیفیکیشن خرید موفق کاربر برای ادمین"""
+def get_charge_reject_reason_kb(tx_id: int, label: str = "⏭ رد بدون دلیل") -> InlineKeyboardMarkup:
+    """دکمه رد فیش بدون ذکر دلیل (در مرحله دریافت دلیل اختیاری)"""
     builder = InlineKeyboardBuilder()
     builder.button(
-        text="📤 ارسال کانفیگ",
+        text=label or "⏭ رد بدون دلیل",
+        callback_data=ChargeDecisionCallback(action="reject_skip", tx_id=tx_id).pack(),
+    )
+    return builder.as_markup()
+
+
+def get_send_config_kb(tx_id: int, refund_label: str | None = None) -> InlineKeyboardMarkup:
+    """دکمه‌های سفارش جدید برای ادمین: تایید خودکار + ارسال دستی + بازگشت وجه"""
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text="⚡ تایید و ساخت کانفیگ (پنل)",
+        callback_data=ApprovePurchaseCallback(tx_id=tx_id).pack()
+    )
+    builder.button(
+        text="📤 ارسال کانفیگ دستی",
         callback_data=SendConfigCallback(tx_id=tx_id).pack()
+    )
+    builder.button(
+        text=refund_label or "↩️ عدم ارسال و بازگشت وجه به کیف پول",
+        callback_data=RefundPurchaseCallback(tx_id=tx_id).pack()
+    )
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def get_retry_provisioning_kb(tx_id: int, refund_label: str | None = None) -> InlineKeyboardMarkup:
+    """دکمه‌های سفارش ناموفق برای ادمین: تلاش مجدد + بازگشت وجه"""
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text="🔁 تلاش مجدد ساخت کانفیگ",
+        callback_data=RetryProvisioningCallback(tx_id=tx_id).pack()
+    )
+    builder.button(
+        text=refund_label or "↩️ عدم ارسال و بازگشت وجه به کیف پول",
+        callback_data=RefundPurchaseCallback(tx_id=tx_id).pack()
+    )
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def get_refund_confirm_kb(tx_id: int, confirm_label: str | None = None,
+                          reason_label: str | None = None,
+                          cancel_label: str | None = None) -> InlineKeyboardMarkup:
+    """تاییدیه «آیا مطمئن هستید؟» برای بازگشت وجه به کیف پول"""
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text=confirm_label or "✅ تایید و بازگشت وجه به کیف پول",
+        callback_data=RefundDecisionCallback(action="confirm", tx_id=tx_id).pack(),
+    )
+    builder.button(
+        text=reason_label or "📝 تایید با ذکر دلیل",
+        callback_data=RefundDecisionCallback(action="reason", tx_id=tx_id).pack(),
+    )
+    builder.button(
+        text=cancel_label or "❌ انصراف",
+        callback_data=RefundDecisionCallback(action="cancel", tx_id=tx_id).pack(),
+    )
+    builder.adjust(1)
+    return builder.as_markup()
+
+
+def get_refund_cancel_kb(tx_id: int, cancel_label: str | None = None) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(
+        text=cancel_label or "❌ انصراف",
+        callback_data=RefundDecisionCallback(action="cancel", tx_id=tx_id).pack(),
     )
     return builder.as_markup()
 
