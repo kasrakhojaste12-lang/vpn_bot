@@ -8,6 +8,7 @@
 
 هیچ مقدار حساسی در این فایل هاردکد نشده است.
 """
+import math
 import os
 from pathlib import Path
 
@@ -63,6 +64,14 @@ def _env_int(name: str, default: int) -> int:
         return int(raw.strip())
     except ValueError:
         return default
+
+
+def _env_nonnegative_float(name: str, default: float) -> float:
+    try:
+        value = float(os.getenv(name, ""))
+    except ValueError:
+        return default
+    return value if math.isfinite(value) and value >= 0 else default
 
 
 # ===================== تنظیمات پایه ربات =====================
@@ -121,13 +130,18 @@ PANEL_AUTH_MODE = (os.getenv("PANEL_AUTH_MODE", "auto") or "auto").strip().lower
 PANEL_GROUP_IDS = [int(x) for x in os.getenv("PANEL_GROUP_IDS", "").replace(" ", "").split(",") if x.isdigit()]
 PANEL_TIMEOUT_SECONDS = _env_int("PANEL_TIMEOUT_SECONDS", 15)
 # پایه backoff برای تلاش مجدد HTTP کلاینت پنل روی خطای شبکه/5xx (ثانیه)
-PANEL_HTTP_BACKOFF_SECONDS = float(os.getenv("PANEL_HTTP_BACKOFF_SECONDS", "0.5") or 0.5)
+PANEL_HTTP_BACKOFF_SECONDS = _env_nonnegative_float("PANEL_HTTP_BACKOFF_SECONDS", 0.5)
 # فاصله اجرای حلقه تلاش مجدد خودکار (ثانیه)؛ 0 = غیرفعال
 PANEL_RETRY_INTERVAL_SECONDS = _env_int("PANEL_RETRY_INTERVAL_SECONDS", 60)
 # پایه backoff برای تلاش مجدد خودکار (ثانیه)
 PANEL_RETRY_BASE_SECONDS = _env_int("PANEL_RETRY_BASE_SECONDS", 60)
 # حداکثر تلاش خودکار برای هر سفارش ناموفق (تلاش دستی محدودیتی ندارد)
 PANEL_MAX_AUTO_ATTEMPTS = _env_int("PANEL_MAX_AUTO_ATTEMPTS", 8)
+
+SERVICE_NOTIFY_INTERVAL_MINUTES = _env_nonnegative_float("SERVICE_NOTIFY_INTERVAL_MINUTES", 5.0)
+SERVICE_NOTIFY_BATCH_SIZE = max(1, _env_int("SERVICE_NOTIFY_BATCH_SIZE", 100))
+SERVICE_NOTIFY_BATCH_DELAY_SECONDS = _env_nonnegative_float("SERVICE_NOTIFY_BATCH_DELAY_SECONDS", 0.2)
+SERVICE_NOTIFY_SEND_DELAY_SECONDS = _env_nonnegative_float("SERVICE_NOTIFY_SEND_DELAY_SECONDS", 0.05)
 
 # ===================== پیام همگانی (Broadcast) =====================
 # حداکثر سرعت ارسال پیام همگانی (پیام در ثانیه). برای رعایت محدودیت تلگرام بین ۱ تا ۲۵ نگه داشته می‌شود.

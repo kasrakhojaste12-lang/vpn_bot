@@ -72,7 +72,7 @@ async def cb_membership_check(callback: CallbackQuery, bot: Bot):
             await callback.answer()
         except Exception:
             pass
-        await _show_success_and_menu(bot, callback, first_name)
+        await _show_menu_only(bot, callback, first_name)
         return
 
     if result.allowed:
@@ -80,7 +80,10 @@ async def cb_membership_check(callback: CallbackQuery, bot: Bot):
             await callback.answer()
         except Exception:
             pass
-        await _show_success_and_menu(bot, callback, first_name)
+        if result.verified:
+            await _show_success_and_menu(bot, callback, first_name)
+        else:
+            await _show_menu_only(bot, callback, first_name)
         return
 
     # هنوز عضو نشده: هشدار کوتاه، بدون باز کردن منو؛ دکمه‌ها حفظ می‌شوند تا دوباره تلاش کند

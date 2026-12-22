@@ -40,6 +40,7 @@ class PurchaseStates(StatesGroup):
     """جریان خرید: صفحه تأیید و ورود کد تخفیف"""
     confirm = State()               # روی صفحه تأیید خرید؛ پذیرش متن به‌عنوان کد تخفیف
     waiting_discount_code = State() # پس از زدن دکمه کد تخفیف، منتظر متن کد
+    renew = State()                 # تأیید قیمت تمدید
 
 
 class BroadcastStates(StatesGroup):

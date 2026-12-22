@@ -12,7 +12,7 @@ class PlanCallback(CallbackData, prefix="plan"):
 
 
 class ConfirmPurchaseCallback(CallbackData, prefix="confirm_buy"):
-    """تایید نهایی خرید یک پلن"""
+    """شناسه یک‌بارمصرف تأیید مبلغ خرید یا تمدید، نه کلید پلن"""
     key: str
 
 
@@ -35,6 +35,7 @@ class AdminWalletActionCallback(CallbackData, prefix="wmanage"):
 class ReferralSendConfigCallback(CallbackData, prefix="refcfg"):
     """ارسال جایزه دعوت به کاربر خاص"""
     user_id: int
+    invitee_id: int
 
 
 class MyServiceRenewCallback(CallbackData, prefix="renew"):
@@ -107,3 +108,4 @@ class BroadcastAudienceCallback(CallbackData, prefix="bc_aud"):
 class BroadcastConfirmCallback(CallbackData, prefix="bc_ok"):
     """تأیید یا انصراف از ارسال پیام همگانی در ربات (فقط ادمین)"""
     action: str
+    preview: str

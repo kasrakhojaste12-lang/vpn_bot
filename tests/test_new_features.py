@@ -91,6 +91,12 @@ class FeatureBotTestBase(BasePanelTest):
         markup = entry["payload"].get("reply_markup") or {}
         return [b for row in (markup.get("inline_keyboard") or []) for b in row]
 
+    def confirmation_button(self) -> str:
+        buttons = self.kb_flat(self.last_method("EditMessageText"))
+        callback = next(b["callback_data"] for b in buttons if b.get("callback_data", "").startswith("confirm_buy:"))
+        self.assertRegex(callback, r"^confirm_buy:[0-9a-f]{32}$")
+        return callback
+
     def texts_since(self, mark: int) -> list[str]:
         result = []
         for m in self.calls_since(mark):
@@ -180,7 +186,8 @@ class DiscountBotTests(FeatureBotTestBase):
 
     async def _confirm(self, uid: int, plan_key: str = "vol_30") -> list[str]:
         mark = self.mark()
-        await self.feed_callback(f"confirm_buy:{plan_key}", uid)
+        self.assertEqual((await self.data_of(uid))["plan_key"], plan_key)
+        await self.feed_callback(self.confirmation_button(), uid)
         return self.texts_since(mark)
 
     async def test_discount_limit_price_reuse_and_price_display(self):
@@ -644,7 +651,10 @@ class BroadcastBotAndPanelTests(FeatureBotTestBase):
         confirm_msg = [m for m in self.calls_since(mark, "SendMessage") if m["payload"].get("reply_markup")]
         self.assertTrue(confirm_msg)
         confirm_buttons = self.kb_flat(confirm_msg[-1])
-        self.assertEqual([b["callback_data"] for b in confirm_buttons], ["bc_ok:send", "bc_ok:cancel"])
+        preview = (await self.data_of(ADMIN_ID))["preview"]
+        self.assertRegex(preview, r"^[0-9a-f]{32}$")
+        self.assertEqual([b["callback_data"] for b in confirm_buttons],
+                         [f"bc_ok:send:{preview}", f"bc_ok:cancel:{preview}"])
         # هنوز چیزی برای گیرندگان ارسال نشده
         self.assertFalse(any(
             m["payload"].get("chat_id") in (6001, 6002)
@@ -654,7 +664,7 @@ class BroadcastBotAndPanelTests(FeatureBotTestBase):
 
         # تأیید و ارسال در پس‌زمینه
         mark = self.mark()
-        await self.feed_callback("bc_ok:send", ADMIN_ID)
+        await self.feed_callback(confirm_buttons[0]["callback_data"], ADMIN_ID)
         self.assertEqual(await self.data_of(ADMIN_ID), {})
         await broadcast.manager.wait_for_idle(timeout=15)
         rows = await db.list_broadcasts(10)
@@ -817,7 +827,7 @@ class PlanExpiryFlowTests(FeatureBotTestBase):
         # خرید اول: ۳۰ روزه از کیف پول
         await self.feed_callback("plan:exp30", uid)
         mark = self.mark()
-        await self.feed_callback("confirm_buy:exp30", uid)
+        await self.feed_callback(self.confirmation_button(), uid)
         self.assertTrue(any("خرید شما با موفقیت ثبت شد" in t for t in self.texts_since(mark)))
         tx1 = (await db.get_user_transactions(uid))[0]
         self.assertEqual(tx1["status"], "awaiting_delivery")
@@ -858,7 +868,7 @@ class PlanExpiryFlowTests(FeatureBotTestBase):
         # خرید دوم (تمدید) در حالی که سرویس فعال است:
         # همان کاربر پنل ویرایش می‌شود؛ ۳۰ روز روی زمان باقی‌مانده + ۵۰ گیگ حجم اضافه
         await self.feed_callback("plan:exp30", uid)
-        await self.feed_callback("confirm_buy:exp30", uid)
+        await self.feed_callback(self.confirmation_button(), uid)
         tx2 = (await db.get_user_transactions(uid))[0]
         self.assertNotEqual(tx2["id"], tx1["id"])
         res = await self.req("POST", f"/orders/{tx2['id']}/approve", {})
@@ -881,7 +891,7 @@ class PlanExpiryFlowTests(FeatureBotTestBase):
         panel_user["expire"] = (datetime.now(timezone.utc) - timedelta(days=5)).isoformat()
         await db.update_balance(uid, 150000)
         await self.feed_callback("plan:exp30", uid)
-        await self.feed_callback("confirm_buy:exp30", uid)
+        await self.feed_callback(self.confirmation_button(), uid)
         tx3 = (await db.get_user_transactions(uid))[0]
         before = int(time.time())
         res = await self.req("POST", f"/orders/{tx3['id']}/approve", {})

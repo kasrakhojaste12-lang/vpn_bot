@@ -21,7 +21,6 @@ import config
 import database as db
 import instant_delivery
 import menu_service
-from callback_data import ConfirmPurchaseCallback
 from handlers import common_handlers
 from states import AdminWalletManageStates, WalletStates
 
@@ -276,7 +275,9 @@ class CommandHandlerTests(BasePanelTest):
         self.assertIn(config.format_toman(120000), summary)
 
         mark = self.mark()
-        await self.feed_callback(ConfirmPurchaseCallback(key="vol_30").pack(), uid, first_name="Ali")
+        confirm = self.kb_flat(self.last_method("EditMessageText")["payload"])[0]["callback_data"]
+        self.assertRegex(confirm, r"^confirm_buy:[0-9a-f]{32}$")
+        await self.feed_callback(confirm, uid, first_name="Ali")
         purchase_edit = self.last_method("EditMessageText")
         user = await db.get_user(uid)
         # موجودی تا زمان تحویل موفق کسر نمی‌شود؛ فقط رزرو (هولد) می‌شود

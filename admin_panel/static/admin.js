@@ -27,17 +27,17 @@
   };
 
   const TABS = [
-    { id: 'overview', icon: '📊', label: 'داشبورد' },
-    { id: 'menu', icon: '🧩', label: 'منو و دکمه‌ها' },
-    { id: 'texts', icon: '📝', label: 'متن‌ها' },
-    { id: 'users', icon: '👥', label: 'کاربران' },
-    { id: 'orders', icon: '🧾', label: 'سفارش‌ها' },
-    { id: 'wallet', icon: '💳', label: 'کیف پول و بازپرداخت' },
-    { id: 'plans', icon: '📦', label: 'پلن‌ها' },
-    { id: 'discounts', icon: '🏷', label: 'کدهای تخفیف' },
-    { id: 'broadcast', icon: '📢', label: 'پیام همگانی' },
-    { id: 'settings', icon: '⚙️', label: 'تنظیمات' },
-    { id: 'panel', icon: '🔌', label: 'پنل PasarGuard' },
+    { id: 'overview', icon: 'layout-dashboard', label: 'داشبورد' },
+    { id: 'menu', icon: 'layout-grid', label: 'منو و دکمه‌ها' },
+    { id: 'texts', icon: 'file-text', label: 'متن‌ها' },
+    { id: 'users', icon: 'users', label: 'کاربران' },
+    { id: 'orders', icon: 'receipt-text', label: 'سفارش‌ها' },
+    { id: 'wallet', icon: 'wallet', label: 'کیف پول و بازپرداخت' },
+    { id: 'plans', icon: 'package', label: 'پلن‌ها' },
+    { id: 'discounts', icon: 'tag', label: 'کدهای تخفیف' },
+    { id: 'broadcast', icon: 'megaphone', label: 'پیام همگانی' },
+    { id: 'settings', icon: 'settings', label: 'تنظیمات' },
+    { id: 'panel', icon: 'server', label: 'پنل PasarGuard' },
   ];
 
   const BROADCAST_AUDIENCE_LABEL = {
@@ -64,6 +64,9 @@
     approved: 'تایید شده',
     rejected: 'رد شده',
     awaiting_delivery: 'در انتظار ساخت/ارسال کانفیگ',
+    delivering: 'در حال تحویل دستی',
+    delivery_uncertain: 'نیازمند بررسی تحویل دستی',
+    refund_pending: 'در انتظار تکمیل بازپرداخت',
     delivered: 'تحویل دستی',
     provisioned: 'ساخته و تحویل شد',
     failed: 'ناموفق در ساخت کانفیگ',
@@ -78,15 +81,15 @@
   };
   const PAYMENT_METHOD_LABEL = { wallet: 'کیف پول', receipt: 'فیش / کارت‌به‌کارت' };
   const ORDER_EVENT_LABEL = {
-    auto_approved: '🤖 تایید خودکار (auto)',
-    instant_approved: '⚡ ارسال فوری از کیف پول (instant/wallet)',
-    manual_approved: '👤 تایید دستی',
-    retry_started: '🔁 تلاش مجدد',
-    provisioning_failed: '❌ ناموفق در ساخت',
-    provisioned: '✅ ساخته و تحویل شد',
-    delivered: '📤 تحویل دستی',
-    refunded: '↩️ بازگشت وجه به کیف پول',
-    panel_cleanup: '🧹 پاک‌سازی کاربر پنل',
+    auto_approved: 'تایید خودکار (auto)',
+    instant_approved: 'ارسال فوری از کیف پول (instant/wallet)',
+    manual_approved: 'تایید دستی',
+    retry_started: 'تلاش مجدد',
+    provisioning_failed: 'ناموفق در ساخت',
+    provisioned: 'ساخته و تحویل شد',
+    delivered: 'تحویل دستی',
+    refunded: 'بازگشت وجه به کیف پول',
+    panel_cleanup: 'پاک‌سازی کاربر پنل',
   };
   const PANEL_AUTH_MODE_LABEL = { auto: 'تشخیص خودکار', api_key: 'کلید API', password: 'نام کاربری و رمز' };
 
@@ -99,6 +102,7 @@
     }
   }
 
+  let fieldId = 0;
   function h(tag, props, ...children) {
     const node = document.createElement(tag);
     if (props) {
@@ -120,6 +124,25 @@
       }
     }
     appendChildren(node, children);
+    if (tag === 'table' && node.tHead && node.classList.contains('tbl')) {
+      const headings = [...node.tHead.rows[0].cells].map(cell => cell.textContent.trim());
+      node.classList.add('records');
+      for (const row of node.tBodies[0].rows) {
+        for (const cell of row.cells) {
+          const label = headings[cell.cellIndex];
+          if (label && label !== 'عملیات') cell.dataset.label = label;
+          else cell.classList.add('record-actions');
+        }
+      }
+    }
+    if (node.classList.contains('field')) {
+      const label = node.querySelector(':scope > label:not([for])');
+      const field = node.querySelector('input, textarea, select');
+      if (label && field && !label.contains(field)) {
+        if (!field.id) field.id = 'form-field-' + (++fieldId);
+        label.htmlFor = field.id;
+      }
+    }
     return node;
   }
 
@@ -133,39 +156,90 @@
   }
 
   function fmtToman(n) {
-    return Number(n || 0).toLocaleString('en-US').replace(/,/g, '٬') + ' تومان';
+    return fa(n) + ' تومان';
   }
 
   // ===================== توست / مودال =====================
-  let toastTimer = null;
-  function toast(message, type) {
-    const el = document.getElementById('toast');
-    if (!el) return;
-    el.textContent = message;
-    el.className = 'toast show ' + (type === 'err' ? 'err' : type === 'ok' ? 'ok' : '');
-    if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { el.className = 'toast'; }, 3800);
+  function glyph(name, size = 20) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('class', 'glyph');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('width', size);
+    svg.setAttribute('height', size);
+    const use = document.createElementNS(ns, 'use');
+    use.setAttribute('href', '/admin/static/icons.svg#' + name);
+    svg.appendChild(use);
+    return svg;
   }
 
-  function openModal(content, opts) {
-    opts = opts || {};
+  function mark() {
+    return h('img', { class: 'brand-mark', width: '36', height: '40', src: '/admin/static/mark.svg', alt: '' });
+  }
+
+  // Kobra Toast interaction: pause on contact, swipe out or dismiss explicitly.
+  let toastTimer;
+  function toast(message, type) {
+    const el = document.getElementById('toast');
+    clearTimeout(toastTimer);
+    function hide() { clearTimeout(toastTimer); el.className = 'toast'; el.inert = true; }
+    let pointer = null;
+    el.inert = false;
+    el.className = 'toast show ' + (type === 'err' ? 'err' : type === 'ok' ? 'ok' : '');
+    el.replaceChildren(glyph(type === 'err' ? 'circle-alert' : 'circle-check'), h('span', null, message),
+      h('button', { type:'button', 'aria-label':'بستن پیام', onClick:hide }, glyph('x', 16)));
+    let remaining = 4800, start;
+    function resume() {
+      if (!el.classList.contains('show') || el.matches(':hover, :focus-within') || pointer !== null || start != null) return;
+      start = performance.now();
+      toastTimer = setTimeout(hide, remaining);
+    }
+    el.onmouseenter = el.onfocusin = () => {
+      if (start == null) return;
+      clearTimeout(toastTimer);
+      remaining -= performance.now() - start;
+      start = null;
+    };
+    el.onmouseleave = el.onfocusout = () => queueMicrotask(resume);
+    el.onpointerdown = e => {
+      if (e.target.closest('button')) return;
+      pointer = e.clientX; el.setPointerCapture(e.pointerId); el.onmouseenter();
+    };
+    el.onpointerup = e => {
+      const dismiss = pointer !== null && Math.abs(e.clientX - pointer) >= 44;
+      pointer = null;
+      if (dismiss) hide(); else resume();
+    };
+    el.onpointercancel = () => { pointer = null; resume(); };
+    resume();
+  }
+
+  let activeClose;
+  function openModal(content, opts = {}) {
+    const parentClose = activeClose;
     const root = document.getElementById('modal-root');
-    const overlay = h('div', { class: 'modal-overlay' });
+    const overlay = h('dialog', { class: 'modal-overlay' });
     const dialog = h('div', { class: 'modal' + (opts.wide ? ' wide' : '') }, content);
-    overlay.appendChild(dialog);
+    const heading = dialog.querySelector('h2, h3');
+    if (heading) {
+      if (!heading.id) heading.id = 'modal-title-' + (++fieldId);
+      overlay.setAttribute('aria-labelledby', heading.id);
+    }
     let closed = false;
-    const onKey = (e) => { if (e.key === 'Escape') close(); };
     const close = () => {
       if (closed) return;
       closed = true;
-      document.removeEventListener('keydown', onKey);
+      if (activeClose === close) activeClose = parentClose;
+      overlay.close();
       overlay.remove();
       if (opts.onClose) opts.onClose();
     };
-    overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) close(); });
-    document.addEventListener('keydown', onKey);
-    clear(root);
+    activeClose = close;
+    overlay.addEventListener('cancel', e => { e.preventDefault(); close(); });
+    overlay.addEventListener('mousedown', e => { if (e.target === overlay) close(); });
+    overlay.appendChild(dialog);
     root.appendChild(overlay);
+    overlay.showModal();
     return { close, dialog };
   }
 
@@ -237,7 +311,7 @@
   }
 
   function makeThemeToggle(className) {
-    const icon = h('span', { class: 'theme-icon', 'aria-hidden': 'true' }, '🌓');
+    const icon = h('span', { class: 'theme-icon', 'aria-hidden': 'true' });
     const text = h('span', { class: 'theme-label' }, 'خودکار');
     const btn = h('button', {
       class: className || 'btn ghost sm theme-toggle',
@@ -252,8 +326,9 @@
     const sync = () => {
       const mode = window.AdminTheme ? window.AdminTheme.getMode() : 'auto';
       const labels = { auto: 'خودکار', light: 'روشن', dark: 'تیره' };
-      const icons = { auto: '🌓', light: '☀️', dark: '🌙' };
-      icon.textContent = icons[mode] || icons.auto;
+      const icons = { auto: 'monitor', light: 'sun', dark: 'moon' };
+      icon.replaceChildren(glyph(icons[mode] || icons.auto, 18));
+      btn.setAttribute('aria-label', 'تغییر پوسته پنل، ' + labels[mode]);
       text.textContent = labels[mode] || labels.auto;
       const resolved = window.AdminTheme ? window.AdminTheme.getResolved() : 'light';
       btn.title = 'پوسته: ' + (labels[mode] || labels.auto) + ' — کلیک برای تغییر (اکنون ' + (resolved === 'dark' ? 'تیره' : 'روشن') + ')';
@@ -283,6 +358,7 @@
   }
 
   function renderAuth() {
+    while (activeClose) activeClose();
     const isSetup = !!state.setupRequired;
     const errBox = h('div', { class: 'error-box hidden', role: 'alert', style: { marginBottom: '12px' } });
     const showErr = (msg) => { errBox.textContent = msg; errBox.classList.remove('hidden'); };
@@ -292,7 +368,7 @@
     const password = h('input', { class: 'input', id: 'auth-password', type: 'password', autocomplete: isSetup ? 'new-password' : 'current-password', required: true });
     const confirm = isSetup ? h('input', { class: 'input', id: 'auth-confirm', type: 'password', autocomplete: 'new-password', required: true }) : null;
     const setupToken = (isSetup && state.setupTokenRequired) ? h('input', { class: 'input', id: 'auth-setup-token', type: 'password', autocomplete: 'off', dir: 'ltr' }) : null;
-    const submit = h('button', { class: 'btn block', type: 'submit' }, isSetup ? 'ساخت حساب و ورود' : 'ورود به پنل');
+    const submit = h('button', { class: 'btn block beam', type: 'submit' }, isSetup ? 'ساخت حساب و ورود' : 'ورود به پنل');
 
     const form = h('form', {
       onSubmit: async (e) => {
@@ -307,6 +383,7 @@
           if (setupToken && !setupToken.value) { showErr('کد راه‌اندازی را وارد کنید.'); return; }
         }
         submit.disabled = true;
+        submit.setAttribute('aria-busy', 'true');
         try {
           const body = { username: u, password: p };
           if (isSetup && setupToken) body.setup_token = setupToken.value;
@@ -320,6 +397,7 @@
           const firstField = err.fields && Object.values(err.fields)[0];
           showErr(firstField || err.message || 'خطا در ورود');
           submit.disabled = false;
+          submit.removeAttribute('aria-busy');
         }
       },
     },
@@ -332,21 +410,21 @@
     );
 
     const card = h('div', { class: 'auth-card' },
-      h('div', { class: 'auth-logo' }, '🛡'),
+      h('div', { class: 'auth-logo' }, mark()),
       h('h1', null, isSetup ? 'راه‌اندازی اولیه پنل مدیریت' : 'ورود به پنل مدیریت'),
       h('p', { class: 'sub' }, isSetup
         ? 'هیچ حساب مدیری وجود ندارد. اولین حساب مدیریت را با نام کاربری و رمز عبور قوی بسازید.'
         : 'ربات فروش VPN — مدیریت منو، متن‌ها، کاربران، سفارش‌ها و پلن‌ها'),
       form
     );
-    document.getElementById('app').replaceChildren(h('div', { class: 'auth-wrap' }, makeThemeToggle('theme-fab'), card));
-    setTimeout(() => { try { username.focus(); } catch (e) {} }, 30);
+    document.getElementById('app').replaceChildren(h('div', { class: 'auth-wrap' }, makeThemeToggle('theme-fab'), card, h('div', {class:'auth-art', 'aria-hidden':'true'})));
+    if (!compact.matches) username.focus({preventScroll: true});
   }
 
   async function enterApp() {
     if (!state.meta) state.meta = await api('/meta');
     renderShell();
-    await switchTab(state.tab || 'overview');
+    await switchTab(viewFromHash(), false);
   }
 
   async function logout() {
@@ -356,46 +434,172 @@
   }
 
   // ===================== پوسته اصلی =====================
-  function renderShell() {
-    const tabs = TABS.map((t) =>
-      h('button', {
-        class: 'tab' + (state.tab === t.id ? ' active' : ''),
-        type: 'button',
-        dataset: { tab: t.id },
-        onClick: () => switchTab(t.id),
-      }, t.icon + ' ' + t.label)
-    );
-    document.getElementById('app').replaceChildren(
-      h('header', { class: 'topbar' },
-        h('div', { class: 'brand' },
-          h('span', { class: 'logo' }, '🛡'),
-          h('div', null, h('strong', null, 'پنل مدیریت ربات VPN'), h('small', null, 'VPN Bot Admin Panel'))
-        ),
-        h('div', { class: 'top-actions' },
-          h('span', { class: 'who' }, '👤 ' + (state.user || '')),
-          makeThemeToggle(),
-          h('button', { class: 'btn ghost sm', type: 'button', onClick: openPasswordModal }, 'تغییر رمز'),
-          h('button', { class: 'btn ghost sm', type: 'button', onClick: logout }, 'خروج')
-        )
-      ),
-      h('nav', { class: 'tabs', id: 'tabs' }, tabs),
-      h('main', { class: 'content', id: 'content' }, h('div', { class: 'loading' }, 'در حال بارگذاری…'))
-    );
+  const compact = window.matchMedia('(max-width: 60rem)');
+  const tabById = new Map(TABS.map(t => [t.id, t]));
+  const navGroups = [
+    ['مدیریت', ['overview', 'orders', 'users', 'wallet']],
+    ['فروشگاه', ['plans', 'discounts']],
+    ['ربات تلگرام', ['menu', 'texts', 'broadcast']],
+    ['سیستم', ['panel', 'settings']],
+  ];
+
+  // BoardUI DashboardSidebar's NavItem: current page, compact label and trailing counter.
+  function navItem(id) {
+    const t = tabById.get(id);
+    return h('button', { type: 'button', class: 'tab', dataset: { tab: id },
+      'aria-label': t.label, onClick: () => switchTab(id) },
+      glyph(t.icon), h('span', { class: 'tab-label' }, t.label),
+      id === 'orders' ? h('span', { class: 'count', id: 'todo-count', hidden: true }) : null);
   }
 
-  async function switchTab(id) {
+  function setNavigation(open) {
+    const shell = document.querySelector('.workspace');
+    if (!shell) return;
+    const mobile = compact.matches;
+    const nav = document.getElementById('tabs');
+    shell.classList.toggle('drawer-open', mobile && open);
+    shell.classList.toggle('condensed', !mobile && !open);
+    nav.inert = mobile && !open;
+    const trigger = document.getElementById('nav-toggle');
+    trigger.setAttribute('aria-expanded', String(open));
+    trigger.setAttribute('aria-label', open ? 'جمع کردن منو' : 'باز کردن منو');
+    trigger.replaceChildren(glyph(mobile ? 'menu' : open ? 'panel-right-close' : 'panel-right-open'));
+    nav.querySelectorAll('.tab').forEach(b => b.title = !open && !mobile ? b.getAttribute('aria-label') : '');
+    shell.querySelector('.stage').inert = mobile && open;
+    if (mobile && open) nav.querySelector('.tab.active')?.focus();
+  }
+
+  function dismissNavigation() {
+    if (!document.querySelector('.drawer-open')) return;
+    setNavigation(false);
+    document.getElementById('nav-toggle').focus();
+  }
+
+  compact.addEventListener('change', () => setNavigation(!compact.matches));
+  document.addEventListener('keydown', (event) => {
+    if (!document.querySelector('.workspace') || document.querySelector('.modal')) return;
+    if (event.key === 'Escape') {
+      dismissNavigation();
+      const account = document.querySelector('.account[open], .quick-info[open]');
+      if (account) { account.open = false; account.querySelector('summary').focus(); }
+    }
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+      event.preventDefault();
+      dismissNavigation();
+      const lookup = document.getElementById('user-lookup');
+      lookup.focus();
+      lookup.select();
+    }
+  });
+  document.addEventListener('click', (event) => {
+    const account = document.querySelector('.account[open]');
+    if (account && !account.contains(event.target)) account.open = false;
+    const help = document.querySelector('.quick-info[open]');
+    if (help && !help.contains(event.target)) help.open = false;
+  });
+
+  function renderShell() {
+    const toggle = h('button', { type: 'button', id: 'nav-toggle', class: 'icon-btn', 'aria-controls': 'tabs',
+      onClick: () => setNavigation(toggle.getAttribute('aria-expanded') !== 'true') });
+    const search = h('input', { id: 'user-lookup', type: 'search', placeholder: 'جستجوی کاربر یا شناسه…',
+      'aria-label': 'جستجوی کاربر یا شناسه', 'aria-keyshortcuts': 'Control+k Meta+k', autocomplete: 'off' });
+    const account = h('details', { class: 'account' },
+      h('summary', { 'aria-label': 'حساب ' + state.user },
+        h('span', { class: 'avatar self', 'aria-hidden': 'true' }, Array.from(state.user || 'م')[0].toUpperCase()),
+        h('bdi', null, state.user), glyph('chevron-down', 16)),
+      h('div', { class: 'account-options' },
+        h('button', { type: 'button', onClick: () => { account.open = false; account.querySelector('summary').focus(); openPasswordModal(); } }, glyph('key-round'), 'تغییر رمز'),
+        h('button', { type: 'button', onClick: logout }, glyph('log-out'), 'خروج')));
+    const rail = h('nav', { class: 'tabs', id: 'tabs', 'aria-label': 'بخش‌های پنل' },
+      h('div', { class: 'brand' }, mark(), h('div', { class: 'brand-name' },
+        h('strong', null, 'پنل مدیریت ربات VPN'), h('small', { dir: 'ltr' }, 'VPN Bot Admin Panel')),
+        h('button', { class: 'icon-btn drawer-close', 'aria-label': 'بستن منو', type: 'button', onClick: dismissNavigation }, glyph('x'))),
+      h('div', { class: 'rail-scroll' }, navGroups.map(([name, ids]) =>
+        h('div', { class: 'nav-group', role: 'group', 'aria-label': name },
+          h('div', { class: 'nav-name' }, name), ids.map(navItem)))));
+    const bar = h('header', { class: 'topbar' },
+      toggle, h('span', { class: 'separator', 'aria-hidden': 'true' }),
+      h('form', { class: 'lookup', role: 'search', onSubmit: e => {
+        e.preventDefault();
+        state.users.q = search.value.trim().replace(/^@/, '').replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d));
+        state.users.page = 1;
+        search.value = '';
+        switchTab('users');
+      } }, glyph('search'), search, h('kbd', { dir: 'ltr' }, navigator.platform.includes('Mac') ? '⌘ K' : 'Ctrl K')),
+      h('div', { class: 'top-actions' }, makeThemeToggle(), h('span', { class: 'separator', 'aria-hidden': 'true' }), account));
+    document.getElementById('app').replaceChildren(
+      h('div', { class: 'workspace' },
+        h('button', { class: 'backdrop', type: 'button', tabIndex: '-1', 'aria-label': 'بستن منو', onClick: dismissNavigation }), rail,
+        h('div', { class: 'stage' }, bar,
+          h('div', { class: 'page' },
+            h('div', { class: 'page-title' }, h('h1', { id: 'view-title', tabindex: '-1' }),
+              h('div', { class: 'date-tools' }, glyph('calendar-days', 17), h('span', { id: 'today' }),
+                h('button', { type: 'button', class: 'icon-btn refresh', 'aria-label': 'به‌روزرسانی داشبورد', title: 'به‌روزرسانی داشبورد', onClick: () => switchTab('overview') }, glyph('refresh-cw', 16)))),
+            h('main', { class: 'content', id: 'content', 'aria-labelledby': 'view-title' })))));
+    setNavigation(!compact.matches);
+  }
+
+  function loading() {
+    return h('div', { class: 'loading ui-sklc-loading', role: 'status', 'aria-busy': 'true', 'aria-label': 'در حال بارگذاری' },
+      [1,2,3,4,5].map(() => h('span', { class: 'ui-sklc', 'aria-hidden': 'true' })));
+  }
+
+  function openOrders(type = '', status = '') {
+    Object.assign(state.txs, { page: 1, type, status });
+    switchTab('orders');
+  }
+
+  function selectedView(id) {
+    dismissNavigation();
+    const account = document.querySelector('.account');
+    if (account) account.open = false;
+    document.getElementById('view-title').textContent = tabById.get(id).label;
+    document.getElementById('today').textContent = new Intl.DateTimeFormat('fa-IR', {
+      weekday: 'long', year: 'numeric', month: 'long', day: 'numeric'
+    }).format(new Date());
+    document.querySelector('.refresh').hidden = id !== 'overview';
+    document.querySelectorAll('#tabs .tab').forEach(b => {
+      const selected = b.dataset.tab === id;
+      b.classList.toggle('active', selected);
+      if (selected) b.setAttribute('aria-current', 'page');
+      else b.removeAttribute('aria-current');
+    });
+    window.scrollTo(0, 0);
+  }
+
+  function viewFromHash() {
+    const [id, filter] = location.hash.slice(1).split('?');
+    if (id === 'orders') {
+      const params = new URLSearchParams(filter);
+      const type = params.get('type'), status = params.get('status');
+      state.txs.type = Object.hasOwn(TX_TYPE_LABEL, type) ? type : '';
+      state.txs.status = Object.hasOwn(TX_STATUS_LABEL, status) ? status : '';
+      state.txs.page = Math.max(1, Math.min(100000, parseInt(params.get('page'), 10) || 1));
+    }
+    return tabById.has(id) ? id : 'overview';
+  }
+  window.addEventListener('hashchange', () => {
+    if (document.querySelector('.workspace')) switchTab(viewFromHash(), false);
+  });
+
+  async function switchTab(id, push = true) {
+    if (!tabById.has(id)) return;
+    if (push && location.hash !== '#' + id) history.pushState(null, '', '#' + id);
+    while (activeClose) activeClose();
+    selectedView(id);
     state.tab = id;
+    if (id !== 'overview') document.getElementById('todo-count').hidden = true;
     if (state.broadcastPollTimer) {
       clearTimeout(state.broadcastPollTimer);
       state.broadcastPollTimer = null;
     }
-    const tabsEl = document.getElementById('tabs');
-    if (tabsEl) {
-      tabsEl.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === id));
-    }
-    const content = document.getElementById('content');
-    if (!content) return;
-    clear(content).appendChild(h('div', { class: 'loading' }, 'در حال بارگذاری…'));
+    // Each navigation owns its response; a slow request can't replace a later view.
+    const previous = document.getElementById('content');
+    if (!previous) return;
+    const content = previous.cloneNode(false);
+    content.dataset.view = id;
+    content.appendChild(loading());
+    previous.replaceWith(content);
     try {
       if (id === 'overview') await renderOverview(content);
       else if (id === 'menu') await renderMenuTab(content);
@@ -411,7 +615,8 @@
     } catch (err) {
       if (err.status === 401) return;
       if (!content.isConnected) return;
-      clear(content).appendChild(h('div', { class: 'error-box' }, 'خطا در بارگذاری: ' + err.message));
+      clear(content).appendChild(h('div', { class: 'error-box', role:'alert' }, 'خطا در بارگذاری: ' + err.message,
+        h('button', { type:'button', class:'btn ghost sm', onClick: () => switchTab(id) }, 'تلاش دوباره')));
     }
   }
 
@@ -454,43 +659,111 @@
   }
 
   // ===================== داشبورد =====================
+  // Rows come from the same ledger as Orders. Filters and review links never change an order.
+  function recentList(content) {
+    const list = h('div', { class: 'recent-body', 'aria-live': 'polite' });
+    const filters = h('div', { class: 'segments', role: 'group', 'aria-label': 'نوع تراکنش' });
+    let generation = 0;
+    async function show(type) {
+      const token = ++generation;
+      for (const button of filters.children) button.setAttribute('aria-pressed', String(button.dataset.kind === type));
+      list.replaceChildren(loading());
+      try {
+        const data = await api('/transactions?per_page=6&page=1&type=' + type);
+        if (token !== generation || !list.isConnected) return;
+        if (!data.transactions.length) {
+          list.replaceChildren(h('div', { class: 'empty' }, glyph('inbox', 28), 'هنوز تراکنشی ثبت نشده است.'));
+          return;
+        }
+        const rows = data.transactions.map(t => {
+          const user = t.first_name || t.username || String(t.user_id);
+          const typeText = t.type === 'purchase' ? t.plan_title || t.plan_key || TX_TYPE_LABEL.purchase : TX_TYPE_LABEL.charge;
+          const date = new Date(t.created_at.replace(' ', 'T') + 'Z');
+          const dateText = Number.isFinite(date.getTime()) ? date.toLocaleString('fa-IR', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }) : t.created_at;
+          const who = h('button', { type: 'button', class: 'person', onClick: () => openUserModal(t.user_id, content),
+            'aria-label': 'جزئیات کاربر ' + user, title: user },
+            h('span', { class: 'avatar tone-' + (t.user_id % 5), 'aria-hidden': 'true' }, Array.from(user)[0]),
+            h('span', { class: 'person-details' }, h('bdi', null, user), h('small', { dir: 'ltr' }, '#' + fa(t.id))));
+          const amount = t.type === 'charge' && !t.amount ? '—' : fa(t.amount);
+          const label = { awaiting_delivery: 'در انتظار ارسال', provisioned: 'تحویل شده', pending: 'در انتظار تأیید',
+            approved: t.type === 'charge' ? 'تأیید شده' : 'در حال پردازش', failed: 'ناموفق' }[t.status] || TX_STATUS_LABEL[t.status] || t.status;
+          const status = txStatusBadge(t.status);
+          status.textContent = label;
+          if (t.type === 'purchase' && t.status === 'approved') status.className = 'badge blue';
+          const symbol = status.classList.contains('green') ? 'circle-check' : status.classList.contains('red') ? 'circle-x' : 'clock-3';
+          status.prepend(glyph(symbol, 14));
+          return h('tr', null, h('td', null, who), h('td', { class: 'recent-type' }, h('bdi', null, typeText)),
+            h('td', { class: 'recent-amount' + (amount === '—' ? ' unpriced' : '') }, amount), h('td', { class: 'recent-state', title: TX_STATUS_LABEL[t.status] }, status),
+            h('td', { class: 'recent-time' }, dateText));
+        });
+        list.replaceChildren(h('table', { class: 'ledger', 'aria-label': 'آخرین تراکنش‌ها' },
+          h('thead', null, h('tr', null, ['کاربر / سفارش','شرح','مبلغ (تومان)','وضعیت','زمان'].map(x => h('th', {scope:'col'}, x)))),
+          h('tbody', null, rows)));
+      } catch (error) {
+        if (!list.isConnected || token !== generation) return;
+        list.replaceChildren(h('div', { class:'empty' }, error.message,
+          h('button', { class:'btn ghost sm', type:'button', onClick: () => show(type) }, 'تلاش دوباره')));
+      }
+    }
+    for (const [value, label] of [['','همه'],['purchase','خرید'],['charge','شارژ']]) {
+      filters.appendChild(h('button', { type:'button', dataset:{ kind:value }, onClick: () => show(value) }, label));
+    }
+    const section = h('section', { class: 'card recent' },
+      h('div', { class: 'block-head' }, h('h2', null, 'آخرین تراکنش‌ها'), filters), list,
+      h('button', { class:'see-all', type:'button', onClick: () => openOrders(filters.querySelector('[aria-pressed=true]').dataset.kind) },
+        'مشاهده همه تراکنش‌ها', glyph('arrow-left', 16)));
+    show('');
+    return section;
+  }
+
+  function renderStats(stats) {
+    const metric = (name, label, value, caption, href) => h('a', { class:'metric stat', href },
+      h('span', { class:'stat-line' }, glyph(name, 19), label, glyph('arrow-up-left', 16)),
+      h('strong', { class:'val' }, fa(value)), h('span', { class:'stat-caption' }, caption));
+    const people = [h('span', { class:'stat' }, fa(stats.active_users) + ' فعال'),
+      h('span', { class:'stat' }, fa(stats.banned_users) + ' مسدود')];
+    return h('div', {class:'stats-grid'},
+      h('a', { class:'metric stat vault', href:'#wallet' },
+        h('span', { class: 'stat-line' }, glyph('wallet', 20), 'مجموع موجودی کیف پول‌ها'),
+        h('strong', { class:'val' }, h('bdi', null, fa(stats.total_wallet_sum)), h('small', null, 'تومان')),
+        h('span', { class:'stat-caption' }, 'دفتر کیف پول', glyph('chevron-left', 16))),
+      metric('users', 'کل کاربران', stats.total_users, people, '#users'),
+      metric('package-check', 'خریدهای موفق', stats.successful_purchases, 'مشاهده خریدها', '#orders?type=purchase'),
+      metric('credit-card', 'شارژهای تاییدشده', stats.successful_charges, 'مشاهده شارژها', '#orders?type=charge&status=approved'));
+  }
+
+  function reviewQueue(stats) {
+    const items = [
+      ['file-clock','فیش‌های در انتظار تایید',stats.pending_charges,'charge','pending','amber'],
+      ['package','سفارش‌های در انتظار کانفیگ',stats.pending_purchases,'purchase','awaiting_delivery','blue'],
+      ['triangle-alert','ساخت کانفیگ ناموفق',stats.failed_purchases,'purchase','failed','red'],
+    ];
+    const total = items.reduce((sum, item) => sum + item[2], 0);
+    const count = document.getElementById('todo-count');
+    count.hidden = !total;
+    count.textContent = fa(total);
+    count.title = fa(total) + ' مورد نیازمند بررسی';
+    return h('section', { class:'card queue' }, h('div', { class:'block-head' }, h('h2', null, 'نیازمند بررسی'),
+      h('span', { class:'queue-count' }, fa(total) + ' مورد')),
+      items.map(([name, label, value, type, status, tone]) => h('a', { class:'queue-row stat ' + tone,
+        href: '#orders?type=' + type + '&status=' + status }, glyph(name, 19), h('span', null, label),
+        h('strong', null, fa(value)), glyph('chevron-left', 16))));
+  }
+
   async function renderOverview(content) {
     const stats = await api('/overview');
     if (state.tab !== 'overview' || !content.isConnected) return;
-    const cards = [
-      { ico: '👥', lbl: 'کل کاربران', val: fa(stats.total_users) },
-      { ico: '✅', lbl: 'کاربران فعال', val: fa(stats.active_users) },
-      { ico: '🚫', lbl: 'کاربران مسدود', val: fa(stats.banned_users) },
-      { ico: '🛒', lbl: 'خریدهای موفق', val: fa(stats.successful_purchases) },
-      { ico: '💳', lbl: 'شارژهای تاییدشده', val: fa(stats.successful_charges) },
-      { ico: '💰', lbl: 'مجموع موجودی کیف پول‌ها', val: stats.total_wallet_sum_text },
-      { ico: '⏳', lbl: 'فیش‌های در انتظار تایید', val: fa(stats.pending_charges) },
-      { ico: '📦', lbl: 'سفارش‌های در انتظار کانفیگ', val: fa(stats.pending_purchases) },
-      { ico: '⚠️', lbl: 'ساخت کانفیگ ناموفق (نیاز به بررسی)', val: fa(stats.failed_purchases) },
-    ];
-    content.replaceChildren(
-      h('div', { class: 'stats-grid' }, cards.map((c) =>
-        h('div', { class: 'stat' },
-          h('div', { class: 'ico' }, c.ico),
-          h('div', null, h('div', { class: 'val' }, c.val), h('div', { class: 'lbl' }, c.lbl))
-        )
-      )),
-      h('section', { class: 'card' },
-        h('h2', null, 'مدیریت زنده ربات'),
-        h('p', { class: 'hint', style: { marginBottom: '10px' } },
-          'هر تغییری که در بخش «منو و دکمه‌ها» یا «متن‌ها» ذخیره کنید، بلافاصله (بدون ری‌استارت) در ربات اعمال می‌شود. ' +
-          'منو به‌صورت درختی و در همه سطوح (زیرمنوها، دسته‌های پلن، صفحه تأیید خرید و ...) قابل ویرایش است و پلن‌های فروش از بخش «پلن‌ها» مدیریت می‌شوند.'
-        ),
-        h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
-          h('button', { class: 'btn sm', type: 'button', onClick: () => switchTab('menu') }, '🧩 مدیریت منو'),
-          h('button', { class: 'btn ghost sm', type: 'button', onClick: () => switchTab('texts') }, '📝 ویرایش متن‌ها'),
-          h('button', { class: 'btn ghost sm', type: 'button', onClick: () => switchTab('users') }, '👥 کاربران'),
-          h('button', { class: 'btn ghost sm', type: 'button', onClick: () => switchTab('orders') }, '🧾 سفارش‌ها'),
-          h('button', { class: 'btn ghost sm', type: 'button', onClick: () => switchTab('plans') }, '📦 پلن‌ها'),
-          h('button', { class: 'btn ghost sm', type: 'button', onClick: () => switchTab('panel') }, '🔌 پنل PasarGuard')
-        )
-      )
-    );
+    const shortcuts = [['menu','مدیریت منو'],['texts','ویرایش متن‌ها'],['users','کاربران'],['orders','سفارش‌ها'],['plans','پلن‌ها'],['panel','پنل PasarGuard']];
+    const tools = h('section', {class:'card shortcuts'},
+      h('div', {class:'block-head'}, h('h2', null, 'دسترسی سریع'),
+        h('details', {class:'quick-info'}, h('summary', {'aria-label':'راهنمای مدیریت زنده ربات'}, glyph('circle-help')),
+          h('div', {class:'quick-note'}, h('h3', null, 'مدیریت زنده ربات'),
+            h('p', null, 'هر تغییری که در بخش «منو و دکمه‌ها» یا «متن‌ها» ذخیره کنید، بلافاصله (بدون ری‌استارت) در ربات اعمال می‌شود. ' +
+              'منو به‌صورت درختی و در همه سطوح (زیرمنوها، دسته‌های پلن، صفحه تأیید خرید و ...) قابل ویرایش است و پلن‌های فروش از بخش «پلن‌ها» مدیریت می‌شوند.')))),
+      h('div', {class:'quick-grid'}, shortcuts.map(([id, label]) =>
+        h('button', {type:'button', onClick: () => switchTab(id)}, glyph(tabById.get(id).icon, 18), label))));
+    content.replaceChildren(renderStats(stats), h('div', {class:'desk'}, recentList(content),
+      h('div', {class:'overview-side'}, reviewQueue(stats), tools)));
   }
 
   // ===================== منوی داینامیک (درخت کامل) =====================
@@ -610,14 +883,9 @@
 
   function previewItemsFor(parentId) {
     const ed = state.menuEditor;
-    let items = childrenOf(parentId).map((i) => Object.assign({}, i));
-    if (ed) {
-      const edParent = ed.parent_id === undefined ? null : ed.parent_id;
-      if (ed.id && edParent === parentId) {
-        items = items.map((i) => (i.id === ed.id ? Object.assign({}, i, ed) : i));
-      } else if (!ed.id && edParent === parentId) {
-        items.push(Object.assign({}, ed, { id: 'draft', parent_id: parentId }));
-      }
+    const items = childrenOf(parentId).map(draftFor).filter((i) => (i.parent_id ?? null) === parentId);
+    if (ed && (ed.parent_id ?? null) === parentId && !items.some((i) => i.id === ed.id)) {
+      items.push({ ...ed, id: ed.id || 'draft' });
     }
     return items;
   }
@@ -632,7 +900,7 @@
   }
 
   function activeFlowContainer() {
-    return state.menuItems.find((i) => i.action_type === 'purchase_confirm' && i.is_active) || null;
+    return state.menuItems.map(draftFor).find((i) => i.action_type === 'purchase_confirm' && i.is_active) || null;
   }
 
   function itemBuildable(item) {
@@ -668,8 +936,9 @@
   }
 
   async function renderMenuTab(content) {
-    const [menuData, plansData] = await Promise.all([api('/menu'), api('/plans')]);
+    const [menuData, plansData, meta] = await Promise.all([api('/menu'), api('/plans'), api('/meta')]);
     if (state.tab !== 'menu' || !content.isConnected) return;
+    state.meta = meta;
     state.menuItems = menuData.items || [];
     state.menuPlans = plansData.plans || [];
     state.menuEditor = null;
@@ -691,7 +960,7 @@
         h('section', { class: 'card' },
           h('div', { class: 'card-head' },
             h('h2', null, 'ساختار منو'),
-            h('button', { class: 'btn sm', type: 'button', onClick: () => openItemEditor(null, null) }, '＋ افزودن گزینه')
+            h('button', { class: 'btn sm', type: 'button', onClick: () => openItemEditor(null, null) }, glyph('plus', 16), 'افزودن گزینه')
           ),
           h('p', { class: 'hint' },
             'همه سطوح منو این‌جا قابل مدیریت هستند: روی هر گزینه کلیک کنید تا ویرایش شود، با دکمه ＋ زیرگزینه اضافه کنید، با کشیدن (Drag & Drop) یا دکمه‌های ↑ ↓ ترتیب را تغییر دهید. در پیش‌نمایش تلفن نیز می‌توانید با کلیک روی دکمه‌ها در زیرمنوها حرکت کنید.'
@@ -705,7 +974,7 @@
             previewPathEl,
             h('div', { class: 'phone' },
               h('div', { class: 'phone-top' },
-                h('div', { class: 'phone-avatar' }, '🛡'),
+                h('div', { class: 'phone-avatar' }, glyph('bot', 18)),
                 h('div', null, h('strong', null, 'ربات VPN'), h('small', null, 'bot'))
               ),
               previewContainer
@@ -808,35 +1077,35 @@
     const upBtn = h('button', {
       class: 'icon-btn', type: 'button', title: 'انتقال به بالا', 'aria-label': 'انتقال به بالا', disabled: idx === 0,
       onClick: (e) => { e.stopPropagation(); moveItem(item, -1); },
-    }, '↑');
+    }, glyph('arrow-up', 16));
     const downBtn = h('button', {
       class: 'icon-btn', type: 'button', title: 'انتقال به پایین', 'aria-label': 'انتقال به پایین', disabled: idx === siblings.length - 1,
       onClick: (e) => { e.stopPropagation(); moveItem(item, 1); },
-    }, '↓');
+    }, glyph('arrow-down', 16));
     const editBtn = h('button', {
       class: 'icon-btn', type: 'button', title: 'ویرایش', 'aria-label': 'ویرایش',
       onClick: (e) => { e.stopPropagation(); openItemEditor(item); },
-    }, '✎');
+    }, glyph('pencil', 16));
     const addChildBtn = isParentCapable(item)
       ? h('button', {
           class: 'icon-btn', type: 'button',
           title: system ? 'افزودن دکمه به صفحه تأیید خرید' : 'افزودن زیرگزینه',
           'aria-label': system ? 'افزودن دکمه به صفحه تأیید خرید' : 'افزودن زیرگزینه',
           onClick: (e) => { e.stopPropagation(); openItemEditor(null, item.id); },
-        }, '＋')
+        }, glyph('plus', 16))
       : null;
     const plansBtn = item.action_type === 'plan_list'
       ? h('button', {
           class: 'icon-btn', type: 'button', title: 'مدیریت پلن‌های این دسته (تب پلن‌ها)', 'aria-label': 'مدیریت پلن‌ها',
           onClick: (e) => { e.stopPropagation(); switchTab('plans'); },
-        }, '📦')
+        }, glyph('package', 16))
       : null;
     const delBtn = system
       ? null
       : h('button', {
           class: 'icon-btn danger', type: 'button', title: 'حذف', 'aria-label': 'حذف',
           onClick: (e) => { e.stopPropagation(); deleteMenuItem(item); },
-        }, '✕');
+        }, glyph('x', 16));
 
     const mainEl = h('div', { class: 'tree-main' });
     if (system) {
@@ -1125,7 +1394,7 @@
     planCategorySelect.value = catKeys.includes(ed.action_key) ? ed.action_key : (catKeys[0] || 'volume');
     if (ed.action_type === 'plan_list') ed.action_key = planCategorySelect.value;
     planCategorySelect.addEventListener('change', () => { ed.action_key = planCategorySelect.value; renderPreview(); });
-    const managePlansBtn = h('button', { class: 'btn-link', type: 'button', onClick: () => switchTab('plans') }, 'رفتن به تب پلن‌ها ←');
+    const managePlansBtn = h('button', { class: 'btn-link', type: 'button', onClick: () => switchTab('plans') }, 'رفتن به تب پلن‌ها');
     const planCategoryGroup = h('div', { class: 'field' },
       h('label', { for: 'f-plancat' }, 'دسته پلن‌ها'),
       planCategorySelect, makeErr('plan_list_action_key'),
@@ -1137,7 +1406,7 @@
 
     // --- مقصد پرش (goto) ---
     const gotoTargets = state.menuItems
-      .filter((i) => (((state.meta && state.meta.goto_target_types) || ['submenu', 'text', 'plan_list']).includes(i.action_type)) && i.id !== ed.id)
+      .filter((i) => i.is_active && state.meta.goto_target_types.includes(i.action_type) && i.id !== ed.id)
       .slice()
       .sort((a, b) => itemPathLabel(a.id).localeCompare(itemPathLabel(b.id), 'fa'));
     const gotoSelect = h('select', { class: 'select', id: 'f-goto' });
@@ -1145,7 +1414,7 @@
     gotoTargets.forEach((i) => gotoSelect.appendChild(h('option', { value: String(i.id) }, itemPathLabel(i.id))));
     const currentGoto = String(ed.action_key === null || ed.action_key === undefined || ed.action_key === '' ? '0' : ed.action_key);
     if (!Array.from(gotoSelect.options).some((o) => o.value === currentGoto)) {
-      gotoSelect.appendChild(h('option', { value: currentGoto }, 'مقصد فعلی (#' + currentGoto + ')'));
+      gotoSelect.appendChild(h('option', { value: currentGoto, disabled: true }, 'مقصد نامعتبر (#' + currentGoto + ') — مقصد جدید انتخاب کنید'));
     }
     gotoSelect.value = currentGoto;
     if (ed.action_type === 'goto') ed.action_key = gotoSelect.value;
@@ -1208,7 +1477,7 @@
         text: 'متغیرهای قابل استفاده: {first_name}، {date}، {time}، {channel}، {support}، {balance}. قالب‌بندی HTML تلگرام (مثل <b> و <code>) پشتیبانی می‌شود.',
         submenu: 'اختیاری؛ اگر خالی باشد نام دکمه نمایش داده می‌شود. متغیرهایی مثل {first_name} و {balance} قابل استفاده‌اند. دکمه بازگشت به‌صورت خودکار به این صفحه اضافه می‌شود.',
         plan_list: 'در این متن {category_title} با نام همین دکمه جایگزین می‌شود. متن پیش‌فرض: «' + ((state.meta.default_category_header || '').replace(/\n/g, ' / ')) + '». دکمه‌های پلن از تب «پلن‌ها» ساخته می‌شوند.',
-        purchase_confirm: 'این متن هنگام انتخاب پلن نمایش داده می‌شود. متغیرها: {plan_title}، {plan_price}، {balance}. اگر خالی باشد متن پیش‌فرض استفاده می‌شود.',
+        purchase_confirm: 'این متن هنگام انتخاب پلن نمایش داده می‌شود. متغیرها: {plan_title}، {plan_price}، {plan_duration}، {balance}. اگر خالی باشد متن پیش‌فرض استفاده می‌شود.',
       };
       responseHint.textContent = responseHints[t] || '';
       urlHint.textContent = t === 'webapp'
@@ -1344,7 +1613,7 @@
   }
 
   async function deleteMenuItem(item) {
-    const childCount = state.menuItems.filter((i) => i.parent_id === item.id).length;
+    const childCount = descendantsOf(item.id).length;
     const extra = childCount > 0 ? '\n' + fa(childCount) + ' زیرگزینه نیز همراه آن حذف می‌شود.' : '';
     const ok = await confirmDialog(
       'حذف گزینه',
@@ -1453,8 +1722,9 @@
     const meta = state.meta || {};
 
     // مسیر فعلی پیش‌نمایش (حذف شناسه‌های ناموجود)
-    state.previewPath = state.previewPath.filter((id) => !!itemById(id));
-    const pathItems = state.previewPath.map((id) => itemById(id)).filter(Boolean);
+    const fallback = { id: 'fallback', label: 'صفحه تأیید خرید', action_type: 'purchase_confirm' };
+    state.previewPath = state.previewPath.filter((id) => id === fallback.id || !!itemById(id));
+    const pathItems = state.previewPath.map((id) => id === fallback.id ? fallback : draftFor(itemById(id)));
     const viewRaw = pathItems.length ? pathItems[pathItems.length - 1] : null;
     const viewItem = viewRaw ? draftFor(viewRaw) : null;
 
@@ -1500,14 +1770,10 @@
             h('button', {
               class: 'tg-btn', type: 'button', title: p.title,
               onClick: () => {
-                if (!flow) {
-                  toast('گروه «صفحه تأیید خرید» فعال یافت نشد.', 'err');
-                  return;
-                }
                 state.previewPlan = p;
-                goPreview(chainTo(viewItem.id).concat([flow.id]));
+                goPreview(state.previewPath.concat([flow ? flow.id : fallback.id]));
               },
-            }, p.title + ' - ' + fmtToman(p.price))
+            }, p.title + ' - ' + p.duration_text + ' - ' + p.price_text)
           ));
         });
         chat.appendChild(rowsWrap);
@@ -1520,15 +1786,23 @@
       chat.appendChild(previewBackRow(target, meta.preview_btn_back || '🔙 بازگشت'));
     } else if (viewItem.action_type === 'purchase_confirm') {
       const samplePlan = state.previewPlan || (state.menuPlans[0] || { title: 'پلن نمونه', price: 90000 });
-      const template = viewItem.response_text || meta.default_plan_summary || '';
+      const template = (viewItem.is_active && viewItem.response_text) || meta.default_plan_summary || '';
       chat.appendChild(h('div', { class: 'bubble' }, renderPlaceholders(template, {
         plan_title: samplePlan.title,
-        plan_price: fmtToman(samplePlan.price),
-        balance: fmtToman(0),
+        plan_price: samplePlan.price_text || fmtToman(samplePlan.price),
+        plan_duration: samplePlan.duration_text || '',
+        balance: '0 تومان',
       })));
-      const items = previewItemsFor(viewItem.id);
-      const count = appendPreviewRows(chat, items);
-      if (!count) chat.appendChild(h('div', { class: 'bubble system' }, 'هیچ دکمه‌ای برای صفحه تأیید خرید تعریف نشده است.'));
+      const items = previewItemsFor(viewItem.id).filter((i) => i.is_active);
+      if (viewItem.is_active && items.some((i) => i.action_type === 'confirm_purchase')) {
+        appendPreviewRows(chat, items);
+      } else {
+        const buy = state.menuItems.find((i) => i.legacy_key === 'menu_buy');
+        appendPreviewRows(chat, [{ action_type: 'confirm_purchase', label: '✅ تایید و پرداخت از کیف پول', is_active: true }]);
+        chat.appendChild(previewBackRow(buy ? buy.id : 0, meta.preview_btn_back));
+      }
+      chat.appendChild(h('div', { class: 'tg-rows' }, h('div', { class: 'tg-row' },
+        h('button', { class: 'tg-btn', type: 'button', onClick: () => toast('در ربات کد تخفیف درخواست می‌شود.', '') }, meta.preview_btn_apply_discount))));
       note = 'این صفحه پس از انتخاب پلن در ربات نمایش داده می‌شود. متن آن (متن خلاصه پلن) و دکمه‌های تأیید/انصراف/اضافه‌شده از همین‌جا قابل ویرایش هستند.';
     } else if (viewItem.action_type === 'builtin') {
       chat.appendChild(h('div', { class: 'bubble system' }, 'اکشن داخلی ربات: ' + builtinLabel(viewItem.action_key)));
@@ -1559,7 +1833,7 @@
     );
 
     function buildTextCard(t) {
-      const ta = h('textarea', { class: 'textarea', rows: '4', spellcheck: 'false', dir: 'auto' });
+      const ta = h('textarea', { class: 'textarea', rows: '3', spellcheck: 'false', dir: 'auto', 'aria-label': t.description || t.key });
       ta.value = t.value || '';
       const saveBtn = h('button', { class: 'btn sm', type: 'button', disabled: true }, 'ذخیره');
       const resetBtn = h('button', { class: 'btn ghost sm', type: 'button', disabled: true }, 'بازنشانی');
@@ -1592,7 +1866,7 @@
         }
       });
       const varsChips = (t.variables || []).map((v) => h('span', { class: 'var-chip mono' }, v));
-      return h('div', { class: 'text-card' },
+      return h('div', { class: 'card text-card' },
         h('div', { class: 'text-card-head' },
           h('span', { class: 'key mono' }, t.key),
           h('span', { class: 'desc' }, t.description || '')
@@ -1612,9 +1886,9 @@
 
     content.replaceChildren(
       varDetails,
-      ...(texts.length
-        ? texts.map(buildTextCard)
-        : [h('div', { class: 'empty' }, 'متنی یافت نشد.')])
+      texts.length
+        ? h('div', { class: 'tiles' }, texts.map(buildTextCard))
+        : h('div', { class: 'empty' }, 'متنی یافت نشد.')
     );
   }
 
@@ -1622,11 +1896,11 @@
   function txStatusCell(t) {
     const parts = [txStatusBadge(t.status)];
     if (t.type === 'purchase' && t.approval_mode === 'auto') {
-      parts.push(h('div', { style: { marginTop: '4px' } }, h('span', { class: 'badge blue' }, '🤖 خودکار (auto)')));
+      parts.push(h('div', { style: { marginTop: '4px' } }, h('span', { class: 'badge blue' }, 'خودکار (auto)')));
     } else if (t.type === 'purchase' && t.approval_mode === 'instant') {
-      parts.push(h('div', { style: { marginTop: '4px' } }, h('span', { class: 'badge green' }, '⚡ ارسال فوری (کیف پول)')));
+      parts.push(h('div', { style: { marginTop: '4px' } }, h('span', { class: 'badge green' }, 'ارسال فوری (کیف پول)')));
     } else if (t.type === 'purchase' && t.approval_mode === 'manual') {
-      parts.push(h('div', { style: { marginTop: '4px' } }, h('span', { class: 'badge' }, '👤 دستی')));
+      parts.push(h('div', { style: { marginTop: '4px' } }, h('span', { class: 'badge' }, 'دستی')));
     }
     if (t.type === 'purchase' && Array.isArray(t.history) && t.history.length) {
       const events = t.history.map((ev) => {
@@ -1634,7 +1908,7 @@
         const actor = ev.actor_type === 'auto' ? 'auto' : (ev.actor_username || ev.actor_type || '');
         return label + (actor ? ' [' + actor + ']' : '');
       });
-      parts.push(h('div', { class: 'muted', style: { fontSize: '11px', marginTop: '4px', whiteSpace: 'normal', lineHeight: '1.7' } }, events.join(' • ')));
+      parts.push(h('details', {class:'order-history'}, h('summary',null,'تاریخچه'), h('div',null, events.join('، '))));
     }
     return h('td', null, parts);
   }
@@ -1653,6 +1927,8 @@
     if (ps === 'provisioned') {
       const label = t.provisioning_action === 'extend' ? 'تمدید شد در پنل' : 'ساخته شد در پنل';
       parts.push(h('span', { class: 'badge green' }, label));
+    } else if (ps === 'uncertain') {
+      parts.push(h('span', { class: 'badge amber' }, 'نتیجه عملیات پنل نامشخص است'));
     } else if (ps === 'failed') {
       parts.push(h('span', { class: 'badge red' }, 'ناموفق'));
     } else if (ps === 'approved') {
@@ -1667,9 +1943,9 @@
     if (t.panel_username) {
       parts.push(h('div', { class: 'mono', style: { fontSize: '12px', marginTop: '4px', direction: 'ltr', textAlign: 'right' } }, t.panel_username));
     }
-    if (ps === 'failed' && t.provisioning_error) {
+    if ((ps === 'failed' || ps === 'uncertain' || t.status === 'failed') && t.provisioning_error) {
       const attempts = t.provisioning_attempts ? ' (تلاش ' + fa(t.provisioning_attempts) + ')' : '';
-      parts.push(h('div', { class: 'muted', style: { fontSize: '11px', marginTop: '4px', maxWidth: '260px', whiteSpace: 'normal' } },
+      parts.push(h('div', { class: 'muted', style: { fontSize: '12px', marginTop: '4px', maxWidth: '260px', whiteSpace: 'normal' } },
         String(t.provisioning_error).slice(0, 160) + attempts));
     }
     return h('div', null, parts);
@@ -1708,7 +1984,7 @@
     });
     const errEl = h('div', { class: 'field-error hidden' });
     const showErr = (msg) => { errEl.textContent = msg; errEl.classList.remove('hidden'); };
-    const submitBtn = h('button', { class: 'btn', id: 'charge-approve-submit', type: 'button' }, '✅ تایید و شارژ کیف پول');
+    const submitBtn = h('button', { class: 'btn', id: 'charge-approve-submit', type: 'button' }, 'تایید و شارژ کیف پول');
     const modal = openModal(h('div', null,
       h('h3', null, 'تایید فیش شارژ #' + t.id),
       h('p', { class: 'muted', style: { fontSize: '13px' } },
@@ -1744,7 +2020,7 @@
       placeholder: 'دلیل رد فیش (اختیاری — برای کاربر ارسال می‌شود)',
     });
     const errEl = h('div', { class: 'field-error hidden' });
-    const submitBtn = h('button', { class: 'btn danger', id: 'charge-reject-submit', type: 'button' }, '❌ رد فیش و اطلاع به کاربر');
+    const submitBtn = h('button', { class: 'btn danger', id: 'charge-reject-submit', type: 'button' }, 'رد فیش و اطلاع به کاربر');
     const modal = openModal(h('div', null,
       h('h3', null, 'رد فیش شارژ #' + t.id),
       h('p', { class: 'muted', style: { fontSize: '13px' } },
@@ -1787,8 +2063,9 @@
       class: 'textarea', rows: '3', maxlength: '300', id: 'order-refund-reason-input',
       placeholder: 'دلیل بازگشت وجه (اختیاری — برای کاربر ارسال می‌شود)',
     });
+    if (t.status === 'refund_pending') reasonInput.value = t.refund_reason || '';
     const errEl = h('div', { class: 'field-error hidden' });
-    const submitBtn = h('button', { class: 'btn danger', id: 'order-refund-submit', type: 'button' }, '↩️ تایید و بازگشت وجه به کیف پول');
+    const submitBtn = h('button', { class: 'btn danger', id: 'order-refund-submit', type: 'button' }, 'تایید و بازگشت وجه به کیف پول');
     const modal = openModal(h('div', null,
       h('h3', null, 'عدم ارسال و بازگشت وجه سفارش #' + t.id),
       h('p', { class: 'muted', style: { fontSize: '13px', whiteSpace: 'normal' } }, detail),
@@ -1806,7 +2083,7 @@
         const res = await api('/orders/' + t.id + '/refund', {
           method: 'POST', body: { reason: reasonInput.value.trim() },
         });
-        toast(res.message || 'سفارش لغو و مبلغ به کیف پول کاربر بازگردانده شد.', 'ok');
+        toast(res.message || 'سفارش لغو شد.', res.result?.customer_notified === false ? 'err' : 'ok');
         modal.close();
         const content = document.getElementById('content');
         if (state.tab === 'orders' && content) await renderOrdersTab(content);
@@ -1815,6 +2092,7 @@
         errEl.textContent = err.message || 'خطا در بازگشت وجه';
         errEl.classList.remove('hidden');
         submitBtn.disabled = false;
+        if (err.status === 502 || err.status === 409) await refreshOrdersAfterAction();
       }
     });
     reasonInput.focus();
@@ -1827,29 +2105,34 @@
       if (withActions) {
         const btns = [];
         if (t.type === 'charge' && t.status === 'pending') {
-          const ab = h('button', { class: 'btn sm', type: 'button' }, '✅ تایید شارژ');
+          const ab = h('button', { class: 'btn sm', type: 'button' }, glyph('check',16), 'تایید شارژ');
           ab.addEventListener('click', () => openChargeApproveModal(t));
           btns.push(ab);
-          const rj = h('button', { class: 'btn ghost sm', type: 'button' }, '❌ رد فیش');
+          const rj = h('button', { class: 'btn ghost sm', type: 'button' }, glyph('x',16), 'رد فیش');
           rj.addEventListener('click', () => openChargeRejectModal(t));
           btns.push(rj);
         }
         if (t.type === 'charge' && t.has_receipt) {
-          const rb = h('button', { class: 'btn ghost sm', type: 'button' }, '📷 مشاهده فیش');
+          const rb = h('button', { class: 'btn ghost sm', type: 'button' }, glyph('camera',16), 'مشاهده فیش');
           rb.addEventListener('click', () => window.open('/admin/api/orders/' + t.id + '/receipt', '_blank'));
           btns.push(rb);
         }
         if (t.type === 'purchase' && t.status === 'awaiting_delivery') {
-          const b = h('button', { class: 'btn sm', type: 'button' }, '⚡ تایید و ساخت کانفیگ');
+          const b = h('button', { class: 'btn sm', type: 'button' }, 'تایید و ساخت کانفیگ');
           b.addEventListener('click', () => runOrderAction(t, 'approve', b));
           btns.push(b);
         } else if (t.type === 'purchase' && t.status === 'failed') {
-          const b = h('button', { class: 'btn sm', type: 'button' }, '🔁 تلاش مجدد');
+          const b = h('button', { class: 'btn sm', type: 'button' }, glyph('rotate-cw',16), 'تلاش مجدد');
           b.addEventListener('click', () => runOrderAction(t, 'retry', b));
           btns.push(b);
         }
-        if (t.type === 'purchase' && ['awaiting_delivery', 'failed', 'pending'].includes(t.status) && !t.refunded_at) {
-          const rb = h('button', { class: 'btn ghost sm', type: 'button' }, '↩️ عدم ارسال و بازگشت وجه به کیف پول');
+        const retryRefund = t.status === 'refund_pending';
+        const needsReview = t.provisioning_status === 'uncertain' ||
+          (t.provisioning_applied && t.provisioning_action === 'extend');
+        if (t.type === 'purchase' && !t.refunded_at && (retryRefund ||
+            (['awaiting_delivery', 'failed', 'pending'].includes(t.status) && !needsReview))) {
+          const rb = h('button', { class: 'btn ghost sm', type: 'button' },
+            retryRefund ? 'تلاش مجدد بازپرداخت' : 'عدم ارسال و بازگشت وجه به کیف پول');
           rb.addEventListener('click', () => runOrderRefund(t, rb));
           btns.push(rb);
         }
@@ -1857,23 +2140,23 @@
       }
       return h('tr', null,
         h('td', { class: 'mono' }, '#' + t.id),
-        showUser ? h('td', null, h('span', { class: 'mono' }, String(t.user_id)), t.first_name ? ' — ' + t.first_name : '') : null,
+        showUser ? h('td', null, h('bdi', null, t.first_name || t.username || '—'), h('small', { class: 'mono customer-id' }, String(t.user_id))) : null,
         h('td', null, TX_TYPE_LABEL[t.type] || t.type),
         h('td', null, t.plan_title || t.plan_key || '—'),
         h('td', null,
-          t.amount_text,
-          t.discount_code ? h('div', { class: 'muted', style: { fontSize: '11px', marginTop: '2px' } },
-            '🏷 ' + t.discount_code + ' — تخفیف ' + fmtToman(t.discount_amount || 0)) : null,
-          (t.type === 'purchase' && t.payment_state) ? h('div', { class: 'muted', style: { fontSize: '11px', marginTop: '2px' } },
-            '💳 ' + (PAYMENT_STATE_LABEL[t.payment_state] || t.payment_state)) : null,
-          (t.type === 'purchase' && t.payment_method) ? h('div', { class: 'muted', style: { fontSize: '11px', marginTop: '2px' } },
-            '🧾 روش پرداخت: ' + (PAYMENT_METHOD_LABEL[t.payment_method] || t.payment_method)) : null,
-          (t.type === 'purchase' && t.refunded_by) ? h('div', { class: 'muted', style: { fontSize: '11px', marginTop: '2px', whiteSpace: 'normal' } },
-            '↩️ بازگشت وجه توسط ' + t.refunded_by + (t.refund_reason ? ' — ' + t.refund_reason : '')) : null,
-          (t.type === 'purchase' && t.amount && t.refund_amount > 0) ? h('div', { class: 'muted', style: { fontSize: '11px', marginTop: '2px' } },
+          h('strong', null, t.type === 'purchase' || t.amount ? fmtToman(t.amount) : '—'),
+          t.discount_code ? h('div', { class: 'muted', style: { fontSize: '12px', marginTop: '2px' } },
+            t.discount_code + ' — تخفیف ' + fmtToman(t.discount_amount || 0)) : null,
+          (t.type === 'purchase' && t.payment_state) ? h('div', { class: 'muted', style: { fontSize: '12px', marginTop: '2px' } },
+            (PAYMENT_STATE_LABEL[t.payment_state] || t.payment_state)) : null,
+          (t.type === 'purchase' && t.payment_method) ? h('div', { class: 'muted', style: { fontSize: '12px', marginTop: '2px' } },
+            'روش پرداخت: ' + (PAYMENT_METHOD_LABEL[t.payment_method] || t.payment_method)) : null,
+          (t.type === 'purchase' && t.refunded_by) ? h('div', { class: 'muted', style: { fontSize: '12px', marginTop: '2px', whiteSpace: 'normal' } },
+            'بازگشت وجه توسط ' + t.refunded_by + (t.refund_reason ? ' — ' + t.refund_reason : '')) : null,
+          (t.type === 'purchase' && t.refunded_at) ? h('div', { class: 'muted', style: { fontSize: '12px', marginTop: '2px' } },
             'بازگشت وجه: ' + fmtToman(t.refund_amount)) : null,
-          (t.type === 'charge' && t.status === 'rejected' && t.reject_reason) ? h('div', { class: 'muted', style: { fontSize: '11px', marginTop: '2px', whiteSpace: 'normal' } },
-            '📝 دلیل رد: ' + t.reject_reason) : null
+          (t.type === 'charge' && t.status === 'rejected' && t.reject_reason) ? h('div', { class: 'muted', style: { fontSize: '12px', marginTop: '2px', whiteSpace: 'normal' } },
+            'دلیل رد: ' + t.reject_reason) : null
         ),
         txStatusCell(t),
         withActions ? h('td', { class: 'wrap' }, provisioningCell(t)) : null,
@@ -1881,7 +2164,7 @@
         actionsCell
       );
     });
-    return h('div', { class: 'table-wrap' },
+    return h('div', { class: 'table-wrap transaction-scroll', tabindex:'0', role:'region', 'aria-label':'تراکنش‌ها' },
       h('table', { class: 'tbl' },
         h('thead', null, h('tr', null, headers.map((x) => h('th', null, x)))),
         h('tbody', null, rows)
@@ -1896,16 +2179,16 @@
     const data = await api('/users?' + qs.toString());
     if (state.tab !== 'users' || !content.isConnected) return;
 
-    const searchInput = h('input', { class: 'input', type: 'search', placeholder: 'جستجو با آیدی، نام یا نام کاربری…' });
+    const searchInput = h('input', { class: 'input', type: 'search', 'aria-label':'جستجوی کاربران', placeholder: 'جستجو با آیدی، نام یا نام کاربری…' });
     searchInput.value = u.q;
     const doSearch = () => { u.q = searchInput.value.trim(); u.page = 1; renderUsersTab(content); };
     searchInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); doSearch(); } });
 
     const rows = data.users.map((user) => h('tr', null,
       h('td', { class: 'mono' }, String(user.telegram_id)),
-      h('td', null, user.first_name || '—'),
+      h('td', null, h('div', {class:'user-name'}, h('span', {class:'avatar tone-' + user.telegram_id % 5, 'aria-hidden':'true'}, Array.from(user.first_name || user.username || '؟')[0]), h('bdi', null, user.first_name || '—'))),
       h('td', { class: 'mono' }, user.username ? '@' + user.username : '—'),
-      h('td', null, user.balance_text),
+      h('td', null, fmtToman(user.wallet_balance)),
       h('td', null, fa(user.invite_count || 0)),
       h('td', null, user.is_banned ? h('span', { class: 'badge red' }, 'مسدود') : h('span', { class: 'badge green' }, 'فعال')),
       h('td', { class: 'mono' }, (user.created_at || '').slice(0, 16)),
@@ -1928,7 +2211,7 @@
       data.users.length
         ? h('div', { class: 'table-wrap' },
             h('table', { class: 'tbl' },
-              h('thead', null, h('tr', null, ['آیدی تلگرام', 'نام', 'نام کاربری', 'موجودی کیف پول', 'دعوت‌ها', 'وضعیت', 'تاریخ عضویت', ''].map((x) => h('th', null, x)))),
+              h('thead', null, h('tr', null, ['آیدی تلگرام', 'نام', 'نام کاربری', 'موجودی کل کیف پول', 'دعوت‌ها', 'وضعیت', 'تاریخ عضویت', ''].map((x) => h('th', null, x)))),
               h('tbody', null, rows)
             ))
         : h('div', { class: 'empty' }, 'کاربری یافت نشد.'),
@@ -1951,7 +2234,9 @@
         ['آیدی تلگرام', String(u.telegram_id)],
         ['نام', u.first_name || '—'],
         ['نام کاربری', u.username ? '@' + u.username : '—'],
-        ['موجودی کیف پول', u.balance_text],
+        ['موجودی کل کیف پول', u.balance_text],
+        ['رزرو شده', u.held_text],
+        ['قابل استفاده', u.available_text],
         ['تعداد دعوت موفق', fa(u.invite_count || 0)],
         ['معرف (referred_by)', u.referred_by ? String(u.referred_by) : '—'],
         ['تاریخ عضویت', u.created_at || '—'],
@@ -2002,8 +2287,9 @@
         )
       );
     };
-    const modal = openModal(holder, { wide: true });
+    if (!content.isConnected) return;
     fill();
+    const modal = openModal(holder, { wide: true });
   }
 
   // ===================== سفارش‌ها / تراکنش‌ها =====================
@@ -2012,16 +2298,20 @@
     const qs = new URLSearchParams({ page: String(tx.page), per_page: String(tx.perPage) });
     if (tx.type) qs.set('type', tx.type);
     if (tx.status) qs.set('status', tx.status);
+    const address = new URLSearchParams(qs);
+    address.delete('per_page');
+    if (tx.page === 1) address.delete('page');
+    history.replaceState(null, '', '#orders' + (address.size ? '?' + address : ''));
     const data = await api('/transactions?' + qs.toString());
-    if (state.tab !== 'orders' || !content.isConnected) return;
+    if (state.tab !== 'orders' || !content.isConnected || location.hash !== '#orders' + (address.size ? '?' + address : '')) return;
 
-    const typeSel = h('select', { class: 'select', onChange: () => { tx.type = typeSel.value; tx.page = 1; renderOrdersTab(content); } },
+    const typeSel = h('select', { class: 'select', 'aria-label': 'نوع تراکنش', onChange: () => { tx.type = typeSel.value; tx.page = 1; renderOrdersTab(content); } },
       h('option', { value: '' }, 'همه انواع'),
       h('option', { value: 'purchase' }, 'خرید سرویس'),
       h('option', { value: 'charge' }, 'شارژ کیف پول')
     );
     typeSel.value = tx.type;
-    const statusSel = h('select', { class: 'select', onChange: () => { tx.status = statusSel.value; tx.page = 1; renderOrdersTab(content); } },
+    const statusSel = h('select', { class: 'select', 'aria-label': 'وضعیت تراکنش', onChange: () => { tx.status = statusSel.value; tx.page = 1; renderOrdersTab(content); } },
       h('option', { value: '' }, 'همه وضعیت‌ها'),
       Object.entries(TX_STATUS_LABEL).map(([k, v]) => h('option', { value: k }, v))
     );
@@ -2061,7 +2351,7 @@
       h('td', null, c.plan_key || '—'),
       h('td', null, txStatusBadge(c.status)),
       h('td', { class: 'mono' }, (c.created_at || '').slice(0, 16)),
-      h('td', null, h('button', { class: 'btn sm danger', type: 'button', onClick: (e) => runOrderRefund(c, e.currentTarget) }, '↩️ بازپرداخت به کیف پول'))
+      h('td', null, h('button', { class: 'btn sm danger', type: 'button', onClick: (e) => runOrderRefund(c, e.currentTarget) }, 'بازپرداخت به کیف پول'))
     ));
     const candidatesCard = h('section', { class: 'card' },
       h('div', { class: 'card-head' },
@@ -2079,7 +2369,7 @@
         : h('div', { class: 'empty' }, 'سفارش کسرشده و تحویل‌نشده‌ای وجود ندارد.')
     );
 
-    const userInput = h('input', { class: 'input', type: 'search', placeholder: 'فیلتر با آیدی عددی کاربر…', dir: 'ltr' });
+    const userInput = h('input', { class: 'input', type: 'search', 'aria-label':'فیلتر با آیدی عددی کاربر', placeholder: 'فیلتر با آیدی عددی کاربر…', dir: 'ltr' });
     userInput.value = w.userId;
     const applyFilter = () => {
       w.userId = userInput.value.trim();
@@ -2116,7 +2406,7 @@
       h('button', { class: 'btn ghost sm', type: 'button', disabled: w.page >= totalPages, onClick: () => { w.page += 1; renderWalletTab(content); } }, 'بعدی')
     );
 
-    const ledgerCard = h('section', { class: 'card', style: { marginTop: '16px' } },
+    const ledgerCard = h('section', { class: 'card' },
       h('div', { class: 'card-head' }, h('h2', null, 'دفتر تراکنش‌های کیف پول'), h('span', { class: 'muted' }, 'تمام شارژ، رزرو، پرداخت، آزادسازی و بازپرداخت‌ها')),
       h('div', { class: 'toolbar' }, userInput,
         h('button', { class: 'btn sm', type: 'button', onClick: applyFilter }, 'فیلتر'),
@@ -2142,9 +2432,9 @@
     const enabledCb = h('input', { type: 'checkbox', id: 'set-membership-enabled' });
     enabledCb.checked = !!ms.enabled;
     const badge = h('span', { class: 'badge ' + (ms.enabled ? 'green' : 'red'), id: 'set-membership-status' },
-      ms.enabled ? '🟢 روشن' : '🔴 خاموش');
+      ms.enabled ? 'روشن' : 'خاموش');
     enabledCb.addEventListener('change', () => {
-      badge.textContent = enabledCb.checked ? '🟢 روشن' : '🔴 خاموش';
+      badge.textContent = enabledCb.checked ? 'روشن' : 'خاموش';
       badge.className = 'badge ' + (enabledCb.checked ? 'green' : 'red');
     });
     const allowCb = h('input', { type: 'checkbox', id: 'set-membership-allow-on-error' });
@@ -2173,7 +2463,7 @@
             class: 'icon-btn danger membership-remove', type: 'button',
             title: 'حذف کانال', 'aria-label': 'حذف کانال',
             onClick: () => row.remove(),
-          }, '✕')
+          }, glyph('x', 16))
         ),
         h('div', { class: 'membership-channel-grid' },
           h('div', { class: 'field' },
@@ -2184,7 +2474,7 @@
             h('label', null, 'لینک عضویت / دعوت کانال (URL دکمه)'),
             urlInput
           ),
-          h('div', { class: 'field field-full' },
+          h('div', { class: 'field' },
             h('label', null, 'برچسب دکمه این کانال (اختیاری)'),
             labelInput
           )
@@ -2208,13 +2498,13 @@
     const addBtn = h('button', {
       class: 'btn ghost sm', id: 'set-membership-add-channel', type: 'button',
       onClick: () => addChannelRow(null),
-    }, '＋ افزودن کانال');
+    }, glyph('plus', 16), 'افزودن کانال');
 
     const errBox = h('div', { class: 'field-error hidden', id: 'set-membership-error' });
     const testBox = h('div', { id: 'set-membership-test-result' });
     const testBtn = h('button', {
       class: 'btn ghost', id: 'set-membership-test', type: 'button',
-    }, '🧪 تست وضعیت ربات در کانال');
+    }, 'تست وضعیت ربات در کانال');
     testBtn.addEventListener('click', async () => {
       testBtn.disabled = true;
       clear(testBox).appendChild(h('div', { class: 'muted' }, 'در حال تست وضعیت ربات در کانال‌ها…'));
@@ -2233,7 +2523,7 @@
           if (r.members_count != null) metaParts.push('تعداد اعضا: ' + fa(r.members_count));
           if (r.title) metaParts.push('عنوان: ' + r.title);
           testBox.appendChild(h('div', { class: 'test-result-row ' + (ok ? 'ok' : 'err') },
-            h('strong', null, (ok ? '✅ ' : '❌ ') + (r.title || r.chat_id || 'کانال')),
+            h('strong', null, (ok ? 'موفق: ' : 'ناموفق: ') + (r.title || r.chat_id || 'کانال')),
             h('div', { class: 'result-detail' }, r.message || ''),
             h('div', { class: 'result-detail mono', style: { direction: 'rtl', unicodeBidi: 'plaintext' } }, metaParts.join(' — '))
           ));
@@ -2264,7 +2554,7 @@
         const saved = res.membership || body.membership;
         enabledCb.checked = !!saved.enabled;
         allowCb.checked = saved.allow_on_error !== false;
-        badge.textContent = saved.enabled ? '🟢 روشن' : '🔴 خاموش';
+        badge.textContent = saved.enabled ? 'روشن' : 'خاموش';
         badge.className = 'badge ' + (saved.enabled ? 'green' : 'red');
         if (res.membership && res.membership.verified_count != null) {
           verifiedCount.textContent = 'کاربران تأییدشده: ' + fa(res.membership.verified_count || 0);
@@ -2282,7 +2572,7 @@
       'membership_welcome_join_text', 'membership_join_notice_text', 'membership_btn_join', 'membership_btn_check',
       'membership_not_joined_text', 'membership_success_text', 'membership_blocked_text',
     ]);
-    return h('section', { class: 'card', id: 'membership-settings-card', style: { marginTop: '16px' } },
+    return h('section', { class: 'card settings-card', id: 'membership-settings-card' },
       h('div', { class: 'card-head' },
         h('h2', null, 'عضویت اجباری در کانال'),
         h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
@@ -2290,38 +2580,44 @@
           badge
         )
       ),
-      h('p', { class: 'hint' },
-        'وقتی روشن باشد، کاربران غیرادمین تا زمانی که در همه کانال‌های زیر عضو نشوند نمی‌توانند از امکانات ربات (منو، دستورها، خرید، کیف پول، تست رایگان و…) استفاده کنند. ' +
-        'کاربر باید در همه کانال‌ها عضو شود؛ برای هر کانال یک دکمه لینک و یک دکمه «✅ عضو شدم» نمایش داده می‌شود. ادمین‌های ADMIN_IDS همیشه مجاز هستند و پیام‌های همگانی/سیستمی از این بررسی معاف‌اند.'
-      ),
-      h('label', { class: 'check-row', style: { marginBottom: '12px' } },
-        enabledCb,
+      h('div', { class: 'membership-policy' },
         h('div', null,
-          h('strong', null, 'فعال بودن عضویت اجباری'),
-          h('div', { class: 'muted', style: { fontSize: '12px' } },
-            'پیش‌فرض خاموش است تا زمان تنظیم کانال‌ها. اگر خاموش باشد هیچ بررسی عضویتی انجام نمی‌شود.')
+          h('p', { class: 'hint' },
+            'وقتی روشن باشد، کاربران غیرادمین تا زمانی که در همه کانال‌های زیر عضو نشوند نمی‌توانند از امکانات ربات (منو، دستورها، خرید، کیف پول، تست رایگان و…) استفاده کنند. ' +
+            'کاربر باید در همه کانال‌ها عضو شود؛ برای هر کانال یک دکمه لینک و یک دکمه «✅ عضو شدم» نمایش داده می‌شود. ادمین‌های ADMIN_IDS همیشه مجاز هستند و پیام‌های همگانی/سیستمی از این بررسی معاف‌اند.'
+          ),
+          h('label', { class: 'check-row' },
+            enabledCb,
+            h('div', null,
+              h('strong', null, 'فعال بودن عضویت اجباری'),
+              h('div', { class: 'muted' },
+                'پیش‌فرض خاموش است تا زمان تنظیم کانال‌ها. اگر خاموش باشد هیچ بررسی عضویتی انجام نمی‌شود.')
+            )
+          )
+        ),
+        h('div', null,
+          h('label', { class: 'check-row' },
+            allowCb,
+            h('div', null,
+              h('strong', null, 'اجازه دادن به کاربران هنگام خطای بررسی عضویت (پیشنهادشده)'),
+              h('div', { class: 'muted' },
+                'اگر getChatMember خطا داد (ربات ادمین نیست، شناسه اشتباه، 429/خطای API) و این گزینه روشن باشد، کاربران موقتاً مجاز می‌شوند تا فروشگاه از کار نیفتد؛ خطا برای ادمین‌ها (با محدودیت نرخ) ارسال می‌شود. اگر خاموش باشد، در زمان خطا کاربران غیرادمین مسدود می‌مانند.')
+            )
+          ),
+          h('div', { class: 'hint' },
+            'متن‌ها و برچسب‌های دکمه‌ها از تب «متن‌ها» قابل ویرایش هستند: ' + textKeys.join('، '))
         )
       ),
-      h('div', { class: 'field', style: { marginBottom: '8px' } },
-        h('label', { style: { fontWeight: '600', display: 'block', marginBottom: '6px' } }, 'کانال‌ها'),
-        h('div', { class: 'hint', style: { marginBottom: '8px', fontSize: '12px' } },
+      h('div', { class: 'membership-channels' },
+        h('h3', null, 'کانال‌ها'),
+        h('div', { class: 'hint' },
           'برای هر کانال، شناسه عددی (مثل -1001234567890) یا @username را برای بررسی getChatMember و لینک عضویت/دعوت را برای دکمه شیشه‌ای وارد کنید. ' +
           'برای کانال خصوصی، شناسه عددی کانال را وارد و لینک دعوت آن را قرار دهید. ربات باید در هر کانال ادمین باشد.'),
         channelsBox,
         addBtn
       ),
-      h('label', { class: 'check-row', style: { marginBottom: '12px' } },
-        allowCb,
-        h('div', null,
-          h('strong', null, 'اجازه دادن به کاربران هنگام خطای بررسی عضویت (پیشنهادشده)'),
-          h('div', { class: 'muted', style: { fontSize: '12px' } },
-            'اگر getChatMember خطا داد (ربات ادمین نیست، شناسه اشتباه، 429/خطای API) و این گزینه روشن باشد، کاربران موقتاً مجاز می‌شوند تا فروشگاه از کار نیفتد؛ خطا برای ادمین‌ها (با محدودیت نرخ) ارسال می‌شود. اگر خاموش باشد، در زمان خطا کاربران غیرادمین مسدود می‌مانند.')
-        )
-      ),
-      h('div', { class: 'hint', style: { marginBottom: '8px', fontSize: '12px' } },
-        'متن‌ها و برچسب‌های دکمه‌ها از تب «متن‌ها» قابل ویرایش هستند: ' + textKeys.join('، ')),
       errBox,
-      h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+      h('div', { class: 'settings-actions' },
         saveBtn,
         testBtn,
         h('button', { class: 'btn ghost', type: 'button', onClick: () => switchTab('texts') }, 'ویرایش متن‌های عضویت اجباری')
@@ -2361,31 +2657,31 @@
       }
     });
 
-    const newUserCard = h('section', { class: 'card' },
+    const newUserCard = h('section', { class: 'card settings-card' },
       h('div', { class: 'card-head' },
         h('h2', null, 'اعلان کاربر جدید به ادمین‌ها'),
         h('span', { class: 'muted' }, 'فقط برای اولین /start هر کاربر')
       ),
-      h('label', { class: 'check-row', style: { marginBottom: '12px' } },
+      h('label', { class: 'check-row' },
         toggle,
         h('div', null,
           h('strong', null, 'ارسال اعلان عضویت کاربر جدید'),
-          h('div', { class: 'muted', style: { fontSize: '12px' } },
+          h('div', { class: 'muted' },
             'وقتی روشن باشد، با اولین /start هر کاربر جدید پیامی شامل آیدی، نام کاربری، نام (کلیک‌پذیر)، زمان عضویت و تعداد کل کاربران برای همه ادمین‌های ADMIN_IDS ارسال می‌شود.')
         )
       ),
-      h('div', { class: 'field', style: { marginBottom: '8px' } },
-        h('label', { style: { fontWeight: '600', display: 'block', marginBottom: '6px' } }, 'متن اعلان (قابل ویرایش)'),
+      h('div', { class: 'field' },
+        h('label', null, 'متن اعلان (قابل ویرایش)'),
         ta
       ),
-      h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '6px', marginBottom: '10px' } },
+      h('div', { class: 'vars' },
         vars.length ? vars.map((v) => h('span', { class: 'var-chip mono' }, v)) : null
       ),
-      h('div', { class: 'hint', style: { marginBottom: '10px', fontSize: '12px' } },
+      h('div', { class: 'hint' },
         'متغیرهای پرکاربرد: {user_mention} (نام کلیک‌پذیر)، {telegram_id}، {username}، {full_name}، {join_time}، {user_count}. همین متن در تب «متن‌ها» با کلید admin_new_user_notify_text هم قابل ویرایش است.'
       ),
       errEl,
-      h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+      h('div', { class: 'settings-actions' },
         saveBtn,
         h('button', { class: 'btn ghost', type: 'button', onClick: () => switchTab('texts') }, 'رفتن به تب متن‌ها')
       )
@@ -2395,8 +2691,8 @@
     const mkNum = (id, value, min, max, label, step) => {
       const inp = h('input', { class: 'input', id, type: 'number', min: String(min), max: String(max), step: String(step || '1'), dir: 'ltr' });
       inp.value = value != null ? String(value) : '';
-      return h('div', { class: 'field', style: { flex: '1 1 160px', minWidth: '140px' } },
-        h('label', { style: { fontWeight: '600', display: 'block', marginBottom: '4px', fontSize: '13px' } }, label),
+      return h('div', { class: 'field' },
+        h('label', null, label),
         inp
       );
     };
@@ -2404,7 +2700,7 @@
     const aaEnabled = h('input', { type: 'checkbox', id: 'set-auto-approve-enabled' });
     aaEnabled.checked = !!aa.enabled;
     const aaStatusBadge = h('span', { class: 'badge ' + (aa.enabled ? 'green' : 'red'), id: 'set-auto-approve-status' },
-      aa.enabled ? '🟢 روشن' : '🔴 خاموش');
+      aa.enabled ? 'روشن' : 'خاموش');
     const aaLabels = {
       wallet: 'فقط پرداخت از کیف پول (پیش‌فرض)',
       wallet_receipt: 'کیف پول + کارت‌به‌کارت/فیش',
@@ -2420,7 +2716,7 @@
     const aaErr = h('div', { class: 'field-error hidden' });
     const aaSave = h('button', { class: 'btn', id: 'set-save-auto-approve', type: 'button' }, 'ذخیره تنظیمات تایید خودکار');
     aaEnabled.addEventListener('change', () => {
-      aaStatusBadge.textContent = aaEnabled.checked ? '🟢 روشن' : '🔴 خاموش';
+      aaStatusBadge.textContent = aaEnabled.checked ? 'روشن' : 'خاموش';
       aaStatusBadge.className = 'badge ' + (aaEnabled.checked ? 'green' : 'red');
     });
     aaSave.addEventListener('click', async () => {
@@ -2438,7 +2734,7 @@
         const res = await api('/settings', { method: 'PUT', body });
         const saved = res.auto_approve || body.auto_approve;
         aaEnabled.checked = !!saved.enabled;
-        aaStatusBadge.textContent = saved.enabled ? '🟢 روشن' : '🔴 خاموش';
+        aaStatusBadge.textContent = saved.enabled ? 'روشن' : 'خاموش';
         aaStatusBadge.className = 'badge ' + (saved.enabled ? 'green' : 'red');
         toast('تنظیمات حالت تایید خودکار ذخیره شد و بلافاصله اعمال می‌شود.', 'ok');
       } catch (err) {
@@ -2448,32 +2744,30 @@
         aaSave.disabled = false;
       }
     });
-    const autoApproveCard = h('section', { class: 'card', style: { marginTop: '16px' } },
+    const autoApproveCard = h('section', { class: 'card settings-card' },
       h('div', { class: 'card-head' },
         h('h2', null, 'حالت تایید خودکار سفارش‌ها'),
         aaStatusBadge
       ),
-      h('label', { class: 'check-row', style: { marginBottom: '12px' } },
+      h('label', { class: 'check-row' },
         aaEnabled,
         h('div', null,
           h('strong', null, 'فعال بودن «حالت تایید خودکار»'),
-          h('div', { class: 'muted', style: { fontSize: '12px' } },
+          h('div', { class: 'muted' },
             'وقتی روشن باشد، سفارش‌های خرید واجد شرایط بدون کلیک ادمین تایید و کانفیگ آن‌ها در PasarGuard ساخته و برای کاربر ارسال می‌شود. پیش‌فرض خاموش است.')
         )
       ),
-      h('div', { class: 'field', style: { marginBottom: '10px', maxWidth: '420px' } },
-        h('label', { style: { fontWeight: '600', display: 'block', marginBottom: '4px', fontSize: '13px' } }, 'دامنه تایید خودکار'),
+      h('div', { class: 'field' },
+        h('label', null, 'دامنه تایید خودکار'),
         aaScope
       ),
-      h('div', { style: { display: 'flex', gap: '12px', flexWrap: 'wrap', marginBottom: '8px' } },
-        aaMaxAmount, aaDailyLimit
-      ),
-      h('div', { class: 'hint hint-warning', style: { marginBottom: '10px', fontSize: '12px' } },
-        '⚠️ هشدار: اگر دامنه را «کیف پول + کارت‌به‌کارت/فیش» یا «همه سفارش‌ها» انتخاب کنید، سفارش‌های پرداخت‌شده با فیش/کارت‌به‌کارت بدون بررسی انسانی ادمین به‌صورت خودکار تایید می‌شوند. برای بررسی دستی فیش‌ها، گزینه «فقط پرداخت از کیف پول» را نگه دارید.'),
-      h('div', { class: 'hint', style: { marginBottom: '8px', fontSize: '12px' } },
+      h('div', { class: 'settings-fields' }, aaMaxAmount, aaDailyLimit),
+      h('div', { class: 'hint hint-warning' },
+        'هشدار: اگر دامنه را «کیف پول + کارت‌به‌کارت/فیش» یا «همه سفارش‌ها» انتخاب کنید، سفارش‌های پرداخت‌شده با فیش/کارت‌به‌کارت بدون بررسی انسانی ادمین به‌صورت خودکار تایید می‌شوند. برای بررسی دستی فیش‌ها، گزینه «فقط پرداخت از کیف پول» را نگه دارید.'),
+      h('div', { class: 'hint' },
         'سفارش‌های بالاتر از سقف مبلغ یا خارج از سقف روزانه کاربر، به‌صورت دستی منتظر تایید ادمین می‌مانند. هر تایید خودکار با نشانه auto در تاریخچه سفارش ثبت می‌شود.'),
       aaErr,
-      h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+      h('div', { class: 'settings-actions' },
         aaSave,
         h('button', { class: 'btn ghost', type: 'button', onClick: () => switchTab('texts') }, 'ویرایش متن‌های تایید خودکار')
       )
@@ -2484,9 +2778,9 @@
     const idEnabled = h('input', { type: 'checkbox', id: 'set-instant-delivery-enabled' });
     idEnabled.checked = id.enabled !== false;
     const idStatusBadge = h('span', { class: 'badge ' + (idEnabled.checked ? 'green' : 'red'), id: 'set-instant-delivery-status' },
-      idEnabled.checked ? '🟢 روشن' : '🔴 خاموش');
+      idEnabled.checked ? 'روشن' : 'خاموش');
     idEnabled.addEventListener('change', () => {
-      idStatusBadge.textContent = idEnabled.checked ? '🟢 روشن' : '🔴 خاموش';
+      idStatusBadge.textContent = idEnabled.checked ? 'روشن' : 'خاموش';
       idStatusBadge.className = 'badge ' + (idEnabled.checked ? 'green' : 'red');
     });
     const idMaxAmount = mkNum(
@@ -2513,7 +2807,7 @@
         const res = await api('/settings', { method: 'PUT', body });
         const saved = res.instant_delivery || body.instant_delivery;
         idEnabled.checked = saved.enabled !== false;
-        idStatusBadge.textContent = idEnabled.checked ? '🟢 روشن' : '🔴 خاموش';
+        idStatusBadge.textContent = idEnabled.checked ? 'روشن' : 'خاموش';
         idStatusBadge.className = 'badge ' + (idEnabled.checked ? 'green' : 'red');
         const savedMax = Number(saved.max_amount || 0);
         idMaxAmount.querySelector('input').value = savedMax > 0 ? String(savedMax) : '';
@@ -2525,27 +2819,27 @@
         idSave.disabled = false;
       }
     });
-    const instantDeliveryCard = h('section', { class: 'card', id: 'instant-delivery-settings-card', style: { marginTop: '16px' } },
+    const instantDeliveryCard = h('section', { class: 'card settings-card', id: 'instant-delivery-settings-card' },
       h('div', { class: 'card-head' },
         h('h2', null, 'ارسال فوری کانفیگ برای خرید از کیف پول'),
         idStatusBadge
       ),
-      h('label', { class: 'check-row', style: { marginBottom: '12px' } },
+      h('label', { class: 'check-row' },
         idEnabled,
         h('div', null,
           h('strong', null, 'فعال بودن «ارسال فوری کانفیگ برای خرید از کیف پول»'),
-          h('div', { class: 'muted', style: { fontSize: '12px' } },
+          h('div', { class: 'muted' },
             'وقتی روشن باشد، خرید از کیف پول (پس از کد تخفیف) بلافاصله در پنل PasarGuard ساخته و لینک اشتراک + QR برای کاربر ارسال می‌شود و دیگر نیازی به تایید ادمین نیست. پیش‌فرض روشن است.')
         )
       ),
-      h('div', { style: { display: 'flex', gap: '12px', flexWrap: 'wrap', marginBottom: '8px' } }, idMaxAmount),
-      h('div', { class: 'hint', style: { marginBottom: '10px', fontSize: '12px' } },
+      idMaxAmount,
+      h('div', { class: 'hint' },
         'اگر مبلغ سفارش از سقف بیشتر باشد یا این گزینه خاموش باشد، همان مسیر قبلی (حالت تایید خودکار در صورت فعال بودن، وگرنه اعلان ادمین با دکمه‌های تایید/ارسال دستی/بازگشت وجه) اجرا می‌شود. ' +
         'پرداخت‌های فیش/کارت‌به‌کارت و شارژ کیف پول مشمول این گزینه نیستند. پول فقط پس از ساخت موفق کانفیگ از کیف پول کسر می‌شود و در صورت خطا رزرو آزاد و سفارش وارد وضعیت تلاش مجدد می‌شود.'),
-      h('div', { class: 'hint', style: { marginBottom: '8px', fontSize: '12px' } },
+      h('div', { class: 'hint' },
         'این گزینه جدا از «حالت تایید خودکار سفارش‌ها» است؛ سفارش‌های تحویل‌شده فوری هرگز دوباره توسط حالت تایید خودکار پردازش نمی‌شوند و هر خرید فوری با نشانه instant/wallet در تاریخچه سفارش ثبت می‌شود.'),
       idErr,
-      h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+      h('div', { class: 'settings-actions' },
         idSave,
         h('button', { class: 'btn ghost', type: 'button', onClick: () => switchTab('texts') }, 'ویرایش متن‌های ارسال فوری')
       )
@@ -2553,17 +2847,6 @@
 
     // ---------- اعلان‌های کمبود حجم / نزدیک انقضا ----------
     const sn = data.service_notify || {};
-    const mkCheck = (id, checked, title, desc) => {
-      const cb = h('input', { type: 'checkbox', id });
-      cb.checked = !!checked;
-      return h('label', { class: 'check-row', style: { marginBottom: '10px' } },
-        cb,
-        h('div', null,
-          h('strong', null, title),
-          h('div', { class: 'muted', style: { fontSize: '12px' } }, desc)
-        )
-      );
-    };
     const snEnabled = h('input', { type: 'checkbox', id: 'set-sn-enabled' }); snEnabled.checked = !!sn.enabled;
     const snVolume = h('input', { type: 'checkbox', id: 'set-sn-volume' }); snVolume.checked = !!sn.volume_enabled;
     const snExpiry = h('input', { type: 'checkbox', id: 'set-sn-expiry' }); snExpiry.checked = !!sn.expiry_enabled;
@@ -2601,44 +2884,41 @@
       }
     });
     const textKeys = data.service_notify_text_keys || [];
-    const serviceCard = h('section', { class: 'card', style: { marginTop: '16px' } },
+    const serviceCard = h('section', { class: 'card settings-card' },
       h('div', { class: 'card-head' },
         h('h2', null, 'اعلان‌های کمبود حجم و نزدیک‌شدن به انقضا'),
         h('span', { class: 'muted' }, 'بررسی دوره‌ای سرویس‌ها در پنل PasarGuard')
       ),
-      h('label', { class: 'check-row', style: { marginBottom: '12px' } },
+      h('label', { class: 'check-row' },
         snEnabled,
         h('div', null,
           h('strong', null, 'فعال بودن کل اعلان‌های سرویس'),
-          h('div', { class: 'muted', style: { fontSize: '12px' } },
+          h('div', { class: 'muted' },
             'حلقه پس‌زمینه هر ' + fa(data.service_notify_interval_minutes != null ? data.service_notify_interval_minutes : 5) + ' دقیقه (قابل تنظیم با SERVICE_NOTIFY_INTERVAL_MINUTES) سرویس‌های مشتریان (پولی و تست) را بررسی می‌کند. هر اعلان برای هر سرویس فقط یک بار ارسال می‌شود و با تمدید/افزایش حجم ریست می‌گردد.')
         )
       ),
-      h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '8px', marginBottom: '8px' } },
-        h('label', { class: 'check-row' }, snVolume, h('div', null, h('strong', null, 'اعلان کمبود حجم'), h('div', { class: 'muted', style: { fontSize: '11px' } }, 'عادی و هشدار شدید')))
+      h('label', { class: 'check-row' },
+        snVolume,
+        h('div', null, h('strong', null, 'اعلان کمبود حجم'), h('div', { class: 'muted' }, 'عادی و هشدار شدید'))
       ),
-      h('div', { style: { display: 'flex', gap: '12px', flexWrap: 'wrap', marginBottom: '12px' } },
-        snLowPct, snCriticalPct
-      ),
-      h('label', { class: 'check-row', style: { marginBottom: '8px' } },
+      h('div', { class: 'settings-fields' }, snLowPct, snCriticalPct),
+      h('label', { class: 'check-row' },
         snExpiry,
-        h('div', null, h('strong', null, 'اعلان نزدیک‌شدن به انقضا'), h('div', { class: 'muted', style: { fontSize: '11px' } }, 'عادی و هشدار شدید'))
+        h('div', null, h('strong', null, 'اعلان نزدیک‌شدن به انقضا'), h('div', { class: 'muted' }, 'عادی و هشدار شدید'))
       ),
-      h('div', { style: { display: 'flex', gap: '12px', flexWrap: 'wrap', marginBottom: '12px' } },
-        snExpiryDays, snCriticalDays
-      ),
-      h('label', { class: 'check-row', style: { marginBottom: '12px' } },
+      h('div', { class: 'settings-fields' }, snExpiryDays, snCriticalDays),
+      h('label', { class: 'check-row' },
         snEnded,
         h('div', null,
           h('strong', null, 'اعلان پایان سرویس (منقضی شدن یا پایان کامل حجم)'),
-          h('div', { class: 'muted', style: { fontSize: '11px' } },
+          h('div', { class: 'muted' },
             'برای هر سرویس پولی و تست، یک بار پس از پایان ارسال می‌شود؛ متن جدا برای تست و سرویس پولی و برچسب دکمه «تمدید سرویس» قابل ویرایش است.')
         )
       ),
-      h('div', { class: 'hint', style: { marginBottom: '8px', fontSize: '12px' } },
+      h('div', { class: 'hint' },
         'متن‌های اعلان‌ها و برچسب دکمه‌ها از تب «متن‌ها» قابل ویرایش هستند: ' + textKeys.join('، ')),
       snErr,
-      h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+      h('div', { class: 'settings-actions' },
         snSave,
         h('button', { class: 'btn ghost', type: 'button', onClick: () => switchTab('texts') }, 'ویرایش متن‌های اعلان‌ها')
       )
@@ -2675,54 +2955,66 @@
       }
     });
     const trialTextKeys = data.trial_text_keys || [];
-    const trialCard = h('section', { class: 'card', style: { marginTop: '16px' } },
+    const trialCard = h('section', { class: 'card settings-card' },
       h('div', { class: 'card-head' },
         h('h2', null, 'تست رایگان (دریافت تست)'),
         h('span', { class: 'muted' }, 'هر کاربر تلگرام فقط یک بار')
       ),
-      h('label', { class: 'check-row', style: { marginBottom: '12px' } },
+      h('label', { class: 'check-row' },
         trEnabled,
         h('div', null,
           h('strong', null, 'فعال بودن دکمه «دریافت تست»'),
-          h('div', { class: 'muted', style: { fontSize: '12px' } },
+          h('div', { class: 'muted' },
             'با غیرفعال شدن، کاربر با زدن دکمه پیام غیرفعال بودن را می‌بیند. کاربر تست با الگوی tg<telegram_id>_test در پنل ساخته می‌شود.')
         )
       ),
-      h('div', { style: { display: 'flex', gap: '12px', flexWrap: 'wrap', marginBottom: '10px' } },
-        trDataGb, trDuration, trConn
-      ),
-      h('div', { class: 'hint', style: { marginBottom: '8px', fontSize: '12px' } },
+      h('div', { class: 'settings-fields' }, trDataGb, trDuration, trConn),
+      h('div', { class: 'hint' },
         tr.hwid_note || 'PasarGuard فیلد محدودیت اتصال هم‌زمان ندارد؛ از hwid_limit (محدودیت دستگاه) استفاده می‌شود.'
       ),
-      h('div', { class: 'hint', style: { marginBottom: '8px', fontSize: '12px' } },
+      h('div', { class: 'hint' },
         'انقضای کاربران تست توسط خود PasarGuard بر اساس زمان انقضای ست‌شده مدیریت می‌شود (حذف خودکار انجام نمی‌شود). متن‌های تست از تب «متن‌ها» قابل ویرایش هستند: ' + trialTextKeys.join('، ')),
       trErr,
-      h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+      h('div', { class: 'settings-actions' },
         trSave,
         h('button', { class: 'btn ghost', type: 'button', onClick: () => switchTab('texts') }, 'ویرایش متن‌های تست')
       )
     );
 
-    let trialsPayload = { trials: [], total: 0 };
-    let trialsError = '';
+    const membershipCard = buildMembershipCard(data);
+    const trialListCard = h('section', { class: 'card', id: 'trial-list' });
+    content.replaceChildren(
+      h('div', { class: 'settings-columns' },
+        h('div', { class: 'settings-stack' }, newUserCard, serviceCard),
+        h('div', { class: 'settings-stack' }, instantDeliveryCard, autoApproveCard, trialCard)
+      ),
+      membershipCard, trialListCard
+    );
+    await loadTrialPage(trialListCard, 1);
+  }
+
+  async function loadTrialPage(card, page) {
+    clear(card).appendChild(h('div', { class: 'muted' }, 'در حال دریافت فهرست تست‌ها…'));
+    let data;
     try {
-      trialsPayload = await api('/trials?per_page=50');
+      data = await api('/trials?per_page=50&page=' + page);
     } catch (err) {
-      trialsError = err.message || 'خطا در دریافت لیست تست‌ها';
+      card.replaceChildren(h('div', { class: 'field-error' }, err.message || 'خطا در دریافت لیست تست‌ها'),
+        h('button', { type: 'button', class: 'btn ghost sm', onClick: () => loadTrialPage(card, page) }, 'تلاش مجدد'));
+      return;
     }
-    if (state.tab !== 'settings' || !content.isConnected) return;
-    const trialRows = trialsPayload.trials || [];
+    const pages = Math.max(1, Math.ceil(data.total / data.per_page));
+    const trialRows = data.trials;
     const trialStatusText = (t) => {
       let label = t.status_label || t.status || '';
       if (t.status === 'active' && !t.delivered) label += ' — پیام ارسال نشد';
       return label;
     };
-    const trialListCard = h('section', { class: 'card', style: { marginTop: '16px' } },
+    card.replaceChildren(
       h('div', { class: 'card-head' },
         h('h2', null, 'کاربران تست رایگان'),
-        h('span', { class: 'muted' }, 'مجموع: ' + fa(trialsPayload.total || 0))
+        h('span', { class: 'muted' }, 'مجموع: ' + fa(data.total))
       ),
-      trialsError ? h('div', { class: 'field-error' }, trialsError) : null,
       trialRows.length
         ? h('div', { class: 'table-wrap' },
             h('table', { class: 'tbl' },
@@ -2742,11 +3034,13 @@
               )))
             )
           )
-        : h('div', { class: 'empty' }, 'هنوز کاربری تست رایگان دریافت نکرده است.')
+        : h('div', { class: 'empty' }, 'هنوز کاربری تست رایگان دریافت نکرده است.'),
+      h('div', { class: 'pager' },
+        h('button', { class: 'btn ghost sm', type: 'button', disabled: page <= 1, onClick: () => loadTrialPage(card, page - 1) }, 'قبلی'),
+        h('span', null, 'صفحه ' + fa(page) + ' از ' + fa(pages)),
+        h('button', { class: 'btn ghost sm', type: 'button', disabled: page >= pages, onClick: () => loadTrialPage(card, page + 1) }, 'بعدی')
+      )
     );
-
-    const membershipCard = buildMembershipCard(data);
-    content.replaceChildren(newUserCard, instantDeliveryCard, autoApproveCard, membershipCard, serviceCard, trialCard, trialListCard);
   }
 
   // ===================== پلن‌ها =====================
@@ -2761,9 +3055,9 @@
       ? fa(plan.users || 0) + ' کاربره'
       : fa(plan.volume_gb || 0) + ' گیگابایت';
     const duration = plan.duration_days ? fa(plan.duration_days) + ' روزه' : 'بدون انقضا';
-    return h('div', { class: 'plan-card' },
+    return h('div', { class: 'card plan-card' },
       h('div', { class: 'title' }, plan.title),
-      h('div', { class: 'price' }, plan.price_text),
+      h('div', { class: 'price' }, fmtToman(plan.price)),
       h('div', { class: 'meta' }, planTypeBadge(plan.type), h('span', { class: 'badge' }, detail), h('span', { class: 'badge' }, duration)),
       h('div', { class: 'muted mono', style: { fontSize: '12px' } }, plan.plan_key),
       h('div', { class: 'actions' },
@@ -2777,12 +3071,12 @@
     const data = await api('/plans');
     if (state.tab !== 'plans' || !content.isConnected) return;
     state.plans = data.plans || [];
-    content.replaceChildren(h('section', { class: 'card' },
+    content.replaceChildren(
       h('div', { class: 'card-head' },
         h('h2', null, 'پلن‌های فروش'),
         h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
           h('button', { class: 'btn ghost sm', type: 'button', onClick: () => switchTab('menu') }, 'بازگشت به منو'),
-          h('button', { class: 'btn sm', type: 'button', onClick: () => openPlanModal(null, content) }, '＋ افزودن پلن')
+          h('button', { class: 'btn sm', type: 'button', onClick: () => openPlanModal(null, content) }, glyph('plus', 16), 'افزودن پلن')
         )
       ),
       h('p', { class: 'hint' },
@@ -2790,9 +3084,9 @@
         'دسته «نامحدود» پلن‌های نوع unlimited، دسته «حجمی» پلن‌های نوع volume و دسته «پیشنهاد ویژه» همه پلن‌ها را نمایش می‌دهد. برای تغییر متن/رنگ دکمه‌های دسته‌ها و صفحه تأیید خرید به تب «منو و دکمه‌ها» بروید.'
       ),
       state.plans.length
-        ? h('div', { class: 'plans-grid' }, state.plans.map((p) => buildPlanCard(p, content)))
+        ? h('div', { class: 'tiles' }, state.plans.map((p) => buildPlanCard(p, content)))
         : h('div', { class: 'empty' }, 'هنوز پلنی تعریف نشده است.')
-    ));
+    );
   }
 
   async function deletePlan(plan, content) {
@@ -2824,7 +3118,10 @@
         if (fieldErrors[k]) { fieldErrors[k].textContent = v; fieldErrors[k].classList.remove('hidden'); }
         else extra.push(v);
       });
-      if (general && extra.length) { errBox.textContent = extra.join(' '); errBox.classList.remove('hidden'); }
+      if (extra.length || (general && !Object.keys(fields || {}).length)) {
+        errBox.textContent = extra.join(' ') || general;
+        errBox.classList.remove('hidden');
+      }
     };
 
     const keyInput = h('input', { class: 'input mono', type: 'text', maxlength: '32', dir: 'ltr', placeholder: 'مثلاً vol_60', disabled: isEdit });
@@ -2979,7 +3276,7 @@
     content.replaceChildren(h('section', { class: 'card' },
       h('div', { class: 'card-head' },
         h('h2', null, 'کدهای تخفیف'),
-        h('button', { class: 'btn sm', type: 'button', onClick: () => openDiscountModal(null, content) }, '＋ ساخت کد تخفیف')
+        h('button', { class: 'btn sm', type: 'button', onClick: () => openDiscountModal(null, content) }, glyph('plus', 16), 'ساخت کد تخفیف')
       ),
       h('p', { class: 'hint' },
         'کدها غیرحساس به بزرگی/کوچکی حروف هستند. هر استفاده هنگام اعمال کد در صفحه تأیید خرید «رزرو» می‌شود و با پرداخت موفق «استفاده‌شده» می‌گردد؛ با لغو خرید (/cancel) یا رهاکردن آن، رزرو آزاد می‌شود. سقف کل شامل رزروها و استفاده‌های موفق است.'
@@ -3039,14 +3336,20 @@
     activeBox.checked = isEdit ? !!discount.is_active : true;
 
     const selectedPlans = new Set((isEdit && discount.allowed_plans) ? discount.allowed_plans.map(String) : []);
-    const planChecks = (state.plans || []).map((p) => {
+    const choices = [...state.plans];
+    for (const key of selectedPlans) {
+      if (!choices.some((p) => p.plan_key === key)) {
+        choices.push({ plan_key: key, title: 'پلن حذف‌شده — برای ذخیره تیک را بردارید' });
+      }
+    }
+    const planChecks = choices.map((p) => {
       const cb = h('input', { type: 'checkbox' });
       cb.checked = selectedPlans.has(p.plan_key);
       cb.addEventListener('change', () => {
         if (cb.checked) selectedPlans.add(p.plan_key);
         else selectedPlans.delete(p.plan_key);
       });
-      return h('label', { class: 'check-row' }, cb, h('span', null, p.title, ' ', h('span', { class: 'muted mono', dir: 'ltr', style: { fontSize: '11px' } }, p.plan_key)));
+      return h('label', { class: 'check-row' }, cb, h('span', null, p.title, ' ', h('span', { class: 'muted mono', dir: 'ltr', style: { fontSize: '12px' } }, p.plan_key)));
     });
 
     const saveBtn = h('button', { class: 'btn', type: 'button' }, isEdit ? 'ذخیره تغییرات' : 'ساخت کد تخفیف');
@@ -3155,7 +3458,7 @@
       : (b.status === 'completed' ? 100 : 0);
     return h('div', { class: 'progress-wrap' },
       h('div', { class: 'progress' }, h('span', { style: { width: pct + '%' } })),
-      h('div', { class: 'muted', style: { fontSize: '11px', marginTop: '3px' } },
+      h('div', { class: 'muted', style: { fontSize: '12px', marginTop: '3px' } },
         fa(processed) + ' از ' + fa(target) + ' (' + fa(pct) + '٪)')
     );
   }
@@ -3179,16 +3482,16 @@
           h('td', null, b.admin_username || (b.admin_id ? String(b.admin_id) : '—')),
           h('td', null, BROADCAST_AUDIENCE_LABEL[b.audience] || b.audience),
           h('td', { class: 'wrap', style: { maxWidth: '280px' } },
-            h('div', { class: 'muted', style: { fontSize: '11px' } }, b.content_type === 'photo' ? '📷 متن + تصویر' : '📝 متن'),
+            h('div', { class: 'muted', style: { fontSize: '12px' } }, b.content_type === 'photo' ? 'متن + تصویر' : 'متن'),
             h('div', { style: { whiteSpace: 'pre-wrap', fontSize: '12px', maxHeight: '80px', overflow: 'hidden' } }, b.text_preview || b.text || '—')
           ),
-          h('td', null, broadcastStatusBadge(b.status), b.error ? h('div', { class: 'muted', style: { fontSize: '11px', marginTop: '3px' } }, b.error) : null),
+          h('td', null, broadcastStatusBadge(b.status), b.error ? h('div', { class: 'muted', style: { fontSize: '12px', marginTop: '3px' } }, b.error) : null),
           h('td', null,
-            h('span', { class: 'badge green' }, '✅ ' + fa(b.sent_count)),
+            h('span', { class: 'badge green' }, 'ارسال‌شده: ' + fa(b.sent_count)),
             ' ',
-            h('span', { class: 'badge red' }, '⚠️ ' + fa(b.failed_count)),
+            h('span', { class: 'badge red' }, 'ناموفق: ' + fa(b.failed_count)),
             ' ',
-            h('span', { class: 'badge amber' }, '🚫 ' + fa(b.blocked_count))
+            h('span', { class: 'badge amber' }, 'مسدود: ' + fa(b.blocked_count))
           ),
           h('td', { style: { minWidth: '140px' } }, broadcastProgressEl(b))
         )))
@@ -3219,15 +3522,17 @@
 
     let photoFileId = null;
     let photoObjectUrl = null;
-    let photoName = '';
+    let uploadVersion = 0;
+    const previewBtn = h('button', { class: 'btn', type: 'button', id: 'bc-preview-btn' }, glyph('eye',16), 'پیش‌نمایش و تأیید ارسال');
     const photoInput = h('input', { type: 'file', id: 'bc-photo', accept: 'image/jpeg,image/png,image/webp' });
     const photoStatus = h('div', { class: 'muted', style: { fontSize: '12px', marginTop: '4px' } }, 'تصویری انتخاب نشده است (اختیاری — حداکثر ۵ مگابایت).');
     const photoThumb = h('img', { alt: 'preview', style: { display: 'none', maxWidth: '180px', maxHeight: '110px', borderRadius: '8px', border: '1px solid var(--border)', marginTop: '6px' } });
     const removePhotoBtn = h('button', { class: 'btn ghost sm', type: 'button', style: { display: 'none', marginTop: '6px' } }, 'حذف تصویر');
 
     function resetPhoto() {
+      uploadVersion++;
+      previewBtn.disabled = false;
       photoFileId = null;
-      photoName = '';
       photoInput.value = '';
       if (photoObjectUrl) { try { URL.revokeObjectURL(photoObjectUrl); } catch (e) {} photoObjectUrl = null; }
       photoThumb.style.display = 'none';
@@ -3238,27 +3543,31 @@
     removePhotoBtn.addEventListener('click', resetPhoto);
     photoInput.addEventListener('change', async () => {
       const file = photoInput.files && photoInput.files[0];
+      resetPhoto();
       if (!file) return;
+      const version = uploadVersion;
       hideErr();
       if (file.size > 5 * 1024 * 1024) {
         showErr('حجم تصویر بیش از ۵ مگابایت است.');
-        resetPhoto();
         return;
       }
+      previewBtn.disabled = true;
+      removePhotoBtn.style.display = 'inline-flex';
       photoStatus.textContent = 'در حال آپلود تصویر…';
       const fd = new FormData();
       fd.append('photo', file, file.name || 'broadcast.jpg');
       try {
         const res = await apiUpload('/broadcasts/photo', fd);
+        if (version !== uploadVersion) return;
+        if (!res.photo_file_id) throw new Error('شناسه تصویر از تلگرام دریافت نشد.');
         photoFileId = res.photo_file_id;
-        photoName = file.name || '';
-        if (photoObjectUrl) { try { URL.revokeObjectURL(photoObjectUrl); } catch (e) {} }
         photoObjectUrl = URL.createObjectURL(file);
         photoThumb.src = photoObjectUrl;
         photoThumb.style.display = 'block';
-        removePhotoBtn.style.display = 'inline-flex';
-        photoStatus.textContent = '✅ تصویر آپلود شد: ' + photoName;
+        photoStatus.textContent = 'تصویر آپلود شد: ' + file.name;
+        previewBtn.disabled = false;
       } catch (err) {
+        if (version !== uploadVersion) return;
         resetPhoto();
         showErr(err.message || 'آپلود تصویر ناموفق بود.');
       }
@@ -3280,8 +3589,8 @@
       return '';
     }
 
-    const previewBtn = h('button', { class: 'btn', type: 'button', id: 'bc-preview-btn' }, '👁 پیش‌نمایش و تأیید ارسال');
     previewBtn.addEventListener('click', async () => {
+      const version = uploadVersion;
       hideErr();
       const payload = buildPayload();
       const vErr = validateClient(payload);
@@ -3289,9 +3598,10 @@
       previewBtn.disabled = true;
       try {
         const res = await api('/broadcasts/preview', { method: 'POST', body: payload });
+        if (version !== uploadVersion || !previewBtn.isConnected) return;
         previewBtn.disabled = false;
         const count = Number(res.count || 0);
-        const sendBtn = h('button', { class: 'btn', type: 'button' }, '📢 تأیید و ارسال به ' + fa(count) + ' کاربر');
+        const sendBtn = h('button', { class: 'btn', type: 'button' }, 'تأیید و ارسال به ' + fa(count) + ' کاربر');
         const confirmModal = openModal(h('div', null,
           h('h3', null, 'پیش‌نمایش و تأیید پیام همگانی'),
           h('div', { class: 'mini-stats' },
@@ -3299,9 +3609,9 @@
             h('div', { class: 'mini-stat' }, h('small', { class: 'muted' }, 'تعداد گیرندگان'), h('strong', { id: 'bc-preview-count' }, fa(count) + ' کاربر')),
             h('div', { class: 'mini-stat' }, h('small', { class: 'muted' }, 'فرمت'), h('strong', { dir: 'ltr' }, payload.format || 'متن ساده'))
           ),
-          payload.photo_file_id ? h('div', { class: 'hint' }, '📷 این پیام همراه با تصویر ارسال می‌شود' + (photoObjectUrl ? ' (تصویر انتخاب‌شده در فرم).' : '.')) : null,
+          payload.photo_file_id ? h('div', { class: 'hint' }, 'این پیام همراه با تصویر ارسال می‌شود' + (photoObjectUrl ? ' (تصویر انتخاب‌شده در فرم).' : '.')) : null,
           h('div', { class: 'preview-card' },
-            h('div', { class: 'muted', style: { fontSize: '11px', marginBottom: '4px' } }, 'متن پیام (همان‌طور که برای کاربران ارسال می‌شود):'),
+            h('div', { class: 'muted', style: { fontSize: '12px', marginBottom: '4px' } }, 'متن پیام (همان‌طور که برای کاربران ارسال می‌شود):'),
             h('div', { class: 'preview-card-text', dir: 'auto' }, payload.text || '—')
           ),
           h('p', { class: 'hint' }, 'با تأیید، ارسال در پس‌زمینه و با محدودیت نرخ تلگرام آغاز می‌شود. گزارش پیشرفت و نتیجه در بخش تاریخچه همین صفحه نمایش داده می‌شود.'),
@@ -3325,6 +3635,7 @@
           }
         });
       } catch (err) {
+        if (version !== uploadVersion) return;
         previewBtn.disabled = false;
         const fieldMsg = err.fields && Object.values(err.fields).length ? Object.values(err.fields).join(' ') : err.message;
         showErr(fieldMsg || 'خطا در پیش‌نمایش پیام');
@@ -3336,26 +3647,25 @@
         h('h2', null, 'ارسال پیام همگانی'),
         h('span', { class: 'muted' }, 'فقط مدیران')
       ),
-      h('div', { class: 'form-grid' },
+      h('div', { class: 'broadcast-fields' },
         h('div', { class: 'field' }, h('label', { for: 'bc-audience' }, 'مخاطب (دسته گیرندگان)'), audienceSel),
-        h('div', { class: 'field' }, h('label', { for: 'bc-format' }, 'فرمت متن'), formatSel)
+        h('div', { class: 'field' }, h('label', { for: 'bc-format' }, 'فرمت متن'), formatSel),
+        h('div', { class: 'field broadcast-message' },
+          h('label', { for: 'bc-text' }, 'متن پیام'),
+          textInput,
+          h('div', { class: 'hint' }, 'حداکثر ۴۰۹۶ کاراکتر برای متن، یا ۱۰۲۴ کاراکتر کپشن در صورت انتخاب تصویر. برای پیش‌نمایش و ارسال، ابتدا مرحله تأیید را طی کنید.')
+        ),
+        h('div', { class: 'field' },
+          h('label', { for: 'bc-photo' }, 'تصویر (اختیاری — JPEG/PNG/WEBP)'),
+          photoInput, photoStatus, photoThumb, removePhotoBtn
+        )
       ),
-      h('div', { class: 'field' },
-        h('label', { for: 'bc-text' }, 'متن پیام'),
-        textInput,
-        h('div', { class: 'hint' }, 'حداکثر ۴۰۹۶ کاراکتر برای متن، یا ۱۰۲۴ کاراکتر کپشن در صورت انتخاب تصویر. برای پیش‌نمایش و ارسال، ابتدا مرحله تأیید را طی کنید.')
-      ),
-      h('div', { class: 'field' },
-        h('label', { for: 'bc-photo' }, 'تصویر (اختیاری — JPEG/PNG/WEBP)'),
-        photoInput, photoStatus, photoThumb, removePhotoBtn
-      ),
-      errBox,
-      h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } }, previewBtn)
+      errBox, previewBtn
     );
 
     const historyWrap = h('div', null, broadcastHistoryTable(data.broadcasts || []));
-    const refreshBtn = h('button', { class: 'btn ghost sm', type: 'button' }, '🔄 بروزرسانی');
-    const historyCard = h('section', { class: 'card', style: { marginTop: '14px' } },
+    const refreshBtn = h('button', { class: 'btn ghost sm', type: 'button' }, glyph('refresh-cw',16), 'بروزرسانی');
+    const historyCard = h('section', { class: 'card' },
       h('div', { class: 'card-head' },
         h('h2', null, 'تاریخچه پیام‌های همگانی'),
         refreshBtn
@@ -3433,7 +3743,7 @@
       syncGroupChecks();
     });
 
-    const groupsBox = h('div', { id: 'panel-groups-list', style: { marginTop: '8px', display: 'flex', flexDirection: 'column', gap: '6px' } },
+    const groupsBox = h('div', { id: 'panel-groups-list' },
       h('div', { class: 'muted', style: { fontSize: '12px' } }, 'برای مشاهده گروه‌های پنل روی «دریافتن گروه‌ها از پنل» کلیک کنید.')
     );
 
@@ -3454,16 +3764,14 @@
           const extra = Array.from(selectedGroups).filter((id) => !groups.some((x) => String(x.id) === id));
           groupsInput.value = known.concat(extra).join(',');
         });
-        return h('label', {
-          class: 'check-row', style: { alignItems: 'flex-start' },
-        },
+        return h('label', { class: 'check-row' },
           cb,
           h('div', null,
             h('div', null,
               h('strong', { class: 'mono', dir: 'ltr' }, '#' + g.id), ' — ' + (g.name || 'بدون نام'),
               g.is_disabled ? h('span', { class: 'badge red', style: { marginRight: '6px' } }, 'غیرفعال') : null
             ),
-            h('div', { class: 'muted', style: { fontSize: '11px' } },
+            h('div', { class: 'muted', style: { fontSize: '12px' } },
               'inbound tags: ' + ((g.inbound_tags || []).join(', ') || '—') +
               (g.total_users != null ? ' — کاربران: ' + fa(g.total_users) : '')
             )
@@ -3501,14 +3809,14 @@
         clear(testBox).appendChild(h('div', {
           class: 'success-box',
         },
-          '✅ اتصال موفق — ادمین: ' + (res.admin_username || '—') +
+          'اتصال موفق — ادمین: ' + (res.admin_username || '—') +
           ' — روش احراز هویت: ' + (PANEL_AUTH_MODE_LABEL[res.auth_mode] || res.auth_mode) +
           ' — تأخیر: ' + fa(res.latency_ms || 0) + ' میلی‌ثانیه — گروه‌ها: ' + fa(groupsCount) +
           (res.groups_error ? ' (خطا در دریافت گروه‌ها: ' + res.groups_error + ')' : '')
         ));
       } else {
         clear(testBox).appendChild(h('div', { class: 'error-box', style: { marginBottom: '0' } },
-          '❌ اتصال ناموفق: ' + (res.error || 'خطای ناشناخته')));
+          'اتصال ناموفق: ' + (res.error || 'خطای ناشناخته')));
       }
     };
 
@@ -3516,12 +3824,11 @@
       class: 'btn', id: 'panel-save', type: 'button', onClick: async () => {
         hideErr();
         saveBtn.disabled = true;
-        const payload = {
-          url: urlInput.value.trim(),
-          username: userInput.value.trim(),
-          auth_mode: authSel.value,
-          group_ids: groupsInput.value.trim(),
-        };
+        const payload = {};
+        if (urlInput.value.trim() !== (s.url || '')) payload.url = urlInput.value.trim();
+        if (userInput.value.trim() !== (s.username || '')) payload.username = userInput.value.trim();
+        if (authSel.value !== (s.auth_mode || 'auto')) payload.auth_mode = authSel.value;
+        if (groupsInput.value.trim() !== (s.group_ids || []).join(',')) payload.group_ids = groupsInput.value.trim();
         if (passInput.value) payload.password = passInput.value;
         else if (clearPassBox.checked) payload.clear_password = true;
         if (keyInput.value.trim()) payload.api_key = keyInput.value.trim();
@@ -3603,21 +3910,19 @@
           h('div', { class: 'field' }, h('label', null, 'روش احراز هویت (PANEL_AUTH_MODE)'), authSel),
           h('div', { class: 'field' }, h('label', null, 'نام کاربری ادمین (PANEL_USERNAME)'), userInput)
         ),
-        h('div', { class: 'field' },
-          h('label', null, 'رمز عبور ادمین (PANEL_PASSWORD)'),
-          passInput,
-          s.has_password
-            ? h('label', { style: { display: 'flex', gap: '6px', alignItems: 'center', fontSize: '12px', marginTop: '6px' } },
-                clearPassBox, 'حذف رمز ذخیره‌شده در پنل وب (بازگشت به .env)')
-            : null
-        ),
-        h('div', { class: 'field' },
-          h('label', null, 'کلید API (PANEL_API_KEY)'),
-          keyInput,
-          s.has_api_key
-            ? h('label', { style: { display: 'flex', gap: '6px', alignItems: 'center', fontSize: '12px', marginTop: '6px' } },
-                clearKeyBox, 'حذف کلید API ذخیره‌شده در پنل وب (بازگشت به .env)')
-            : null
+        h('div', { class: 'form-grid' },
+          h('div', { class: 'field' },
+            h('label', null, 'رمز عبور ادمین (PANEL_PASSWORD)'), passInput,
+            s.has_password
+              ? h('label', { class: 'check-row' }, clearPassBox, 'حذف رمز ذخیره‌شده در پنل وب (بازگشت به .env)')
+              : null
+          ),
+          h('div', { class: 'field' },
+            h('label', null, 'کلید API (PANEL_API_KEY)'), keyInput,
+            s.has_api_key
+              ? h('label', { class: 'check-row' }, clearKeyBox, 'حذف کلید API ذخیره‌شده در پنل وب (بازگشت به .env)')
+              : null
+          )
         ),
         h('div', { class: 'field' },
           h('label', null, 'گروه‌های پیش‌فرض کاربر جدید (PANEL_GROUP_IDS)'),

@@ -593,9 +593,10 @@ class InstantBotFlowTests(InstantBase):
         await self.feed_callback("plan:instant_plan", uid, first_name="Ali")
         # اسکرین تأیید برای همین پیام ساخته شد؛ دو بار همزمان روی تایید بزن
         mark = self.mark()
+        confirm = self.confirmation_button()
         await asyncio.gather(
-            self.feed_callback("confirm_buy:instant_plan", uid, first_name="Ali"),
-            self.feed_callback("confirm_buy:instant_plan", uid, first_name="Ali"),
+            self.feed_callback(confirm, uid, first_name="Ali"),
+            self.feed_callback(confirm, uid, first_name="Ali"),
         )
 
         purchases = [t for t in await db.get_user_transactions(uid, limit=20) if t["type"] == "purchase"]
@@ -623,7 +624,7 @@ class InstantBotFlowTests(InstantBase):
 
         # ضربه بعدی روی همان دکمه قدیمی → سفارش/سرویس دوم ساخته نمی‌شود
         mark2 = self.mark()
-        await self.feed_callback("confirm_buy:instant_plan", uid, first_name="Ali")
+        await self.feed_callback(confirm, uid, first_name="Ali")
         purchases2 = [t for t in await db.get_user_transactions(uid, limit=20) if t["type"] == "purchase"]
         self.assertEqual(len(purchases2), 1)
         self.assertEqual((await db.get_user(uid))["wallet_balance"], 110000)
@@ -638,7 +639,7 @@ class InstantBotFlowTests(InstantBase):
         await self.feed_callback("plan:instant_plan", uid, first_name="Ali")
         before_panel = len(self.state.requests)
         mark = self.mark()
-        await self.feed_callback("confirm_buy:instant_plan", uid, first_name="Ali")
+        await self.feed_callback(self.confirmation_button(), uid, first_name="Ali")
         purchases = [t for t in await db.get_user_transactions(uid, limit=20) if t["type"] == "purchase"]
         self.assertEqual(purchases, [])
         self.assertEqual((await db.get_user(uid))["wallet_balance"], 10000)
@@ -659,7 +660,7 @@ class InstantBotFlowTests(InstantBase):
         uid = 7203
         await self.make_user(uid, 200000)
         await self.feed_callback("plan:instant_plan", uid, first_name="Ali")
-        await self.feed_callback("confirm_buy:instant_plan", uid, first_name="Ali")
+        await self.feed_callback(self.confirmation_button(), uid, first_name="Ali")
         purchases = [t for t in await db.get_user_transactions(uid, limit=20) if t["type"] == "purchase"]
         self.assertEqual(len(purchases), 1)
         tx1 = purchases[0]["id"]
@@ -668,7 +669,10 @@ class InstantBotFlowTests(InstantBase):
         self.assertEqual((await db.get_user(uid))["wallet_balance"], 150000)
 
         mark = self.mark()
-        renew_data = MyServiceRenewCallback(tx_id=tx1).pack()
+        await self.feed_callback(MyServiceRenewCallback(tx_id=tx1).pack(), uid, first_name="Ali")
+        self.assertEqual(len(await db.get_user_transactions(uid)), 1)
+        self.assertIn(config.format_toman(50000), self.last_method("EditMessageText")["payload"]["text"])
+        renew_data = self.confirmation_button()
         await asyncio.gather(
             self.feed_callback(renew_data, uid, first_name="Ali"),
             self.feed_callback(renew_data, uid, first_name="Ali"),
@@ -852,9 +856,15 @@ class InstantAdminApiTests(InstantBase):
             await self.make_user(uid, 100000, username="miniinst")
             headers = self._tg_headers(uid, "miniinst", token)
 
+            async def quote(body, auth):
+                quoted = await self.client.post('/api/quote', json=body, headers=auth)
+                self.assertEqual(quoted.status, 200, await quoted.text())
+                return {**body, **await quoted.json()}
+
+            buy_body = await quote({"plan_key": "instant_plan", "idempotency_key": "web-i-1"}, headers)
             res = await self.client.post(
                 "/api/buy",
-                json={"plan_key": "instant_plan", "idempotency_key": "web-i-1"},
+                json=buy_body,
                 headers=headers,
             )
             self.assertEqual(res.status, 200, await res.text())
@@ -873,7 +883,7 @@ class InstantAdminApiTests(InstantBase):
             # تکرار همان کلید (retry بعد از قطعی شبکه/double tap) → همان سفارش
             res = await self.client.post(
                 "/api/buy",
-                json={"plan_key": "instant_plan", "idempotency_key": "web-i-1"},
+                json=buy_body,
                 headers=headers,
             )
             self.assertEqual(res.status, 200, await res.text())
@@ -893,6 +903,8 @@ class InstantAdminApiTests(InstantBase):
                 "discount_code": "web10",
                 "idempotency_key": "web-i-disc",
             }
+            body = await quote(body, headers2)
+            self.assertEqual(body["expected_amount"], 45000)
             res = await self.client.post("/api/buy", json=body, headers=headers2)
             self.assertEqual(res.status, 200, await res.text())
             disc = await res.json()
@@ -915,7 +927,7 @@ class InstantAdminApiTests(InstantBase):
             self.assertEqual(reds[0]["status"], "used")
 
             # تمدید از Mini App: فوری + تکرار همان کلید → همان سفارش تمدید
-            renew_body = {"tx_id": first["tx_id"], "idempotency_key": "web-r-1"}
+            renew_body = await quote({"tx_id": first["tx_id"], "idempotency_key": "web-r-1"}, headers)
             res = await self.client.post("/api/renew", json=renew_body, headers=headers)
             self.assertEqual(res.status, 200, await res.text())
             renew = await res.json()

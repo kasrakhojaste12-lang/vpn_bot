@@ -12,11 +12,19 @@ import time
 from datetime import datetime
 from config import DB_NAME, SUPPORT_USERNAME
 
+_PLAN_JSON = """json_object('plan_key', plan_key, 'price', price, 'title', title,
+                           'type', type, 'volume_gb', volume_gb, 'users', users,
+                           'duration_days', duration_days)"""
+DISCOUNT_RESERVATION_TTL = 30 * 60
+
 # ===================== مقداردهی اولیه دیتابیس =====================
 
 async def init_db():
     """ساخت جداول در صورت عدم وجود - باید هنگام استارت ربات فراخوانی شود"""
     async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        previous = await db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        existing_tables = {row[0] for row in await previous.fetchall()}
         await db.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 telegram_id     INTEGER PRIMARY KEY,
@@ -29,6 +37,14 @@ async def init_db():
                 membership_verified    INTEGER NOT NULL DEFAULT 0,
                 membership_verified_at TEXT,
                 created_at      TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS referral_rewards (
+                invitee_id INTEGER PRIMARY KEY,
+                inviter_id INTEGER NOT NULL,
+                notified INTEGER NOT NULL DEFAULT 0,
+                delivered INTEGER NOT NULL DEFAULT 0
             )
         """)
         await db.execute("""
@@ -145,6 +161,21 @@ async def init_db():
                 provisioned_at   TEXT
             )
         """)
+        # Save both sides of a PUT. A timed-out response is not proof the panel did nothing.
+        columns = await db.execute("PRAGMA table_info(provisioned_services)")
+        if 'prior_limit' not in {row[1] for row in await columns.fetchall()}:
+            # Old extensions saved a target but no baseline. The panel may have applied it.
+            await db.execute("ALTER TABLE provisioned_services ADD COLUMN prior_limit INTEGER")
+            await db.execute(
+                """UPDATE provisioned_services SET status='uncertain'
+                   WHERE action='extend' AND applied=0 AND data_limit_bytes IS NOT NULL
+                     AND expire_at IS NOT NULL AND status IN ('failed', 'pending')"""
+            )
+        await _ensure_column(db, "provisioned_services", "prior_expire", "INTEGER")
+        await _ensure_column(db, "provisioned_services", "applied_seq", "INTEGER")
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_service_apply_order ON provisioned_services(applied_seq)"
+        )
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_provisioned_services_user ON provisioned_services(user_id, id)"
         )
@@ -380,6 +411,16 @@ async def init_db():
         await _ensure_column(db, "transactions", "auto_approved_at", "INTEGER DEFAULT 0")
         await _ensure_column(db, "transactions", "approved_by", "TEXT")
         await _ensure_column(db, "transactions", "idempotency_key", "TEXT")
+        await _ensure_column(db, "transactions", "plan_snapshot", "TEXT")
+        await _ensure_column(db, "transactions", "renewal_username", "TEXT")
+        await _ensure_column(db, "transactions", "renewal_source_id", "INTEGER")
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS cancelled_checkout_keys (
+                user_id INTEGER NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                PRIMARY KEY (user_id, idempotency_key)
+            ) WITHOUT ROWID
+        """)
         await db.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_transactions_user_idempotency "
             "ON transactions(user_id, idempotency_key) "
@@ -406,13 +447,9 @@ async def init_db():
                    END
                WHERE type = 'purchase' AND (payment_method IS NULL OR TRIM(payment_method) = '')"""
         )
-        await db.commit()
-
-        # Seed plans from config if the table is empty
-        from config import PLANS
-        cursor = await db.execute("SELECT COUNT(*) FROM plans")
-        count = (await cursor.fetchone())[0]
-        if count == 0:
+        # Only seed a new table. An admin may intentionally empty the catalog.
+        if "plans" not in existing_tables:
+            from config import PLANS
             for key, plan in PLANS.items():
                 await db.execute(
                     """INSERT INTO plans (plan_key, title, price, type, volume_gb, users, duration_days)
@@ -428,8 +465,17 @@ async def init_db():
                     ),
                 )
 
+        # Existing open orders have no historical terms. Preserve the last known plan
+        # before any further edits, leaving missing plans for explicit review.
+        await db.execute(
+            f"""UPDATE transactions SET plan_snapshot = COALESCE((
+                    SELECT {_PLAN_JSON} FROM plans WHERE plan_key = transactions.plan_key
+                ), 'null') WHERE type = 'purchase' AND plan_snapshot IS NULL
+                  AND status IN ('awaiting_delivery', 'approved', 'failed')"""
+        )
+
         # Seed/migrate dynamic menu & bot texts with the values that were previously hardcoded.
-        from defaults import get_default_texts, get_default_menu_items
+        from defaults import get_default_texts, get_default_menu_items, migrate_refund_texts
 
         for key, (value, description) in get_default_texts().items():
             await db.execute(
@@ -437,6 +483,7 @@ async def init_db():
                 (key, value, description),
             )
 
+        await migrate_refund_texts(db)
         cursor = await db.execute("SELECT COUNT(*) FROM menu_items")
         menu_count = (await cursor.fetchone())[0]
         if menu_count == 0:
@@ -446,8 +493,8 @@ async def init_db():
             await _migrate_menu_v2(db)
         # برچسب‌گذاری گزینه‌های منوی پیش‌فرضی که دستور مستقیم دارند (مثل /support)
         await _migrate_command_menu_keys(db)
-        # افزودن گزینه «دریافت تست» به منوی اصلی دیتابیس‌های موجود (idempotent)
-        await _migrate_trial_menu_item(db)
+        if "trials" not in existing_tables:
+            await _migrate_trial_menu_item(db)
         await db.commit()
 
 
@@ -703,7 +750,7 @@ async def _migrate_command_menu_keys(conn) -> None:
 async def _migrate_trial_menu_item(conn) -> None:
     """افزودن گزینه داینامیک «دریافت تست» به منوی اصلی در صورت نبودن (idempotent)."""
     cursor = await conn.execute(
-        "SELECT id FROM menu_items WHERE parent_id IS NULL AND action_type = 'builtin' "
+        "SELECT id FROM menu_items WHERE action_type = 'builtin' "
         "AND action_key = 'get_trial' LIMIT 1"
     )
     if await cursor.fetchone() is not None:
@@ -727,31 +774,13 @@ async def _migrate_trial_menu_item(conn) -> None:
 async def get_or_create_user(telegram_id: int, username: str = None,
                               first_name: str = None, referred_by: int = None) -> dict:
     """اگر کاربر وجود ندارد می‌سازد، در غیر این صورت اطلاعات فعلی را برمی‌گرداند"""
-    async with aiosqlite.connect(DB_NAME) as db:
-        db.row_factory = aiosqlite.Row
-        cursor = await db.execute(
-            "SELECT * FROM users WHERE telegram_id = ?", (telegram_id,)
-        )
-        row = await cursor.fetchone()
-        if row:
-            return dict(row)
-
-        await db.execute(
-            """INSERT INTO users (telegram_id, username, first_name, referred_by)
-               VALUES (?, ?, ?, ?)""",
-            (telegram_id, username, first_name, referred_by)
-        )
-        await db.commit()
-
-        cursor = await db.execute(
-            "SELECT * FROM users WHERE telegram_id = ?", (telegram_id,)
-        )
-        row = await cursor.fetchone()
-        return dict(row)
+    user, _ = await register_new_user(telegram_id, username, first_name, referred_by)
+    return user
 
 
 async def register_new_user(telegram_id: int, username: str = None,
-                            first_name: str = None, referred_by: int = None) -> tuple[dict, bool]:
+                            first_name: str = None, referred_by: int = None,
+                            referral_target: int = 0) -> tuple[dict, bool]:
     """ثبت اتمیک کاربر و برگرداندن (user, is_new).
 
     با BEGIN IMMEDIATE انجام می‌شود تا دو /start همزمان نتوانند دو بار «کاربر جدید»
@@ -773,6 +802,21 @@ async def register_new_user(telegram_id: int, username: str = None,
                    VALUES (?, ?, ?, ?)""",
                 (int(telegram_id), username, first_name, referred_by),
             )
+            if referred_by and referred_by != telegram_id and referral_target > 0:
+                await db.execute(
+                    """UPDATE users SET invite_count = invite_count + 1
+                       WHERE telegram_id = ? AND is_banned = 0""", (referred_by,),
+                )
+                reward = await db.execute(
+                    """UPDATE users SET invite_count = invite_count - ?
+                       WHERE telegram_id = ? AND is_banned = 0 AND invite_count >= ?""",
+                    (referral_target, referred_by, referral_target),
+                )
+                if reward.rowcount:
+                    await db.execute(
+                        "INSERT INTO referral_rewards (invitee_id, inviter_id) VALUES (?, ?)",
+                        (telegram_id, referred_by),
+                    )
             cursor = await db.execute(
                 "SELECT * FROM users WHERE telegram_id = ?", (int(telegram_id),)
             )
@@ -875,27 +919,32 @@ async def get_membership_verified_count() -> int:
         return int(row[0]) if row else 0
 
 
-async def increment_invite_count(telegram_id: int) -> int:
-    """تعداد دعوت‌های موفق را یکی اضافه می‌کند و مقدار جدید را برمی‌گرداند"""
+async def pending_referral_rewards(invitee_id: int | None = None) -> list[dict]:
     async with aiosqlite.connect(DB_NAME) as db:
-        await db.execute(
-            "UPDATE users SET invite_count = invite_count + 1 WHERE telegram_id = ?",
-            (telegram_id,)
-        )
-        await db.commit()
+        db.row_factory = aiosqlite.Row
         cursor = await db.execute(
-            "SELECT invite_count FROM users WHERE telegram_id = ?", (telegram_id,)
+            """SELECT invitee_id, inviter_id FROM referral_rewards
+               WHERE delivered = 0 AND notified = 0 AND (? IS NULL OR invitee_id = ?)
+               ORDER BY invitee_id LIMIT 20""", (invitee_id, invitee_id),
         )
-        row = await cursor.fetchone()
-        return row[0] if row else 0
+        return [dict(row) for row in await cursor.fetchall()]
 
 
-async def reset_invite_count(telegram_id: int):
+async def mark_reward_notified(invitee_id: int):
     async with aiosqlite.connect(DB_NAME) as db:
-        await db.execute(
-            "UPDATE users SET invite_count = 0 WHERE telegram_id = ?", (telegram_id,)
+        await db.execute("UPDATE referral_rewards SET notified = 1 WHERE invitee_id = ?", (invitee_id,))
+        await db.commit()
+
+
+async def claim_referral_reward(invitee_id: int, inviter_id: int, *, release=False) -> bool:
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute(
+            """UPDATE referral_rewards SET delivered = ?
+               WHERE invitee_id = ? AND inviter_id = ? AND delivered = ?""",
+            (int(not release), invitee_id, inviter_id, int(release)),
         )
         await db.commit()
+        return cursor.rowcount == 1
 
 
 async def clear_bot_blocked(telegram_id: int) -> None:
@@ -952,12 +1001,15 @@ async def create_transaction(user_id: int, amount: int, tx_type: str,
         payment_method = "receipt" if (receipt_photo_id and str(receipt_photo_id).strip()) else "wallet"
     async with aiosqlite.connect(DB_NAME) as db:
         cursor = await db.execute(
-            """INSERT INTO transactions
+            f"""INSERT INTO transactions
                (user_id, amount, type, status, receipt_photo_id, plan_key,
-                original_amount, discount_code, discount_amount, payment_state, payment_method)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                original_amount, discount_code, discount_amount, payment_state, payment_method,
+                plan_snapshot)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                       (SELECT {_PLAN_JSON} FROM plans WHERE plan_key = ?))""",
             (user_id, amount, tx_type, status, receipt_photo_id, plan_key,
-             original_amount, discount_code, int(discount_amount or 0), payment_state, payment_method)
+             original_amount, discount_code, int(discount_amount or 0), payment_state, payment_method,
+             plan_key if tx_type == "purchase" else None)
         )
         await db.commit()
         return cursor.lastrowid
@@ -984,6 +1036,32 @@ async def get_transaction_by_idempotency_key(user_id: int,
         )
         row = await cursor.fetchone()
         return dict(row) if row else None
+
+
+async def abandon_checkout(user_id: int, key: str) -> dict | None:
+    """Return an already placed order, or prevent its delayed submission. Never refund here."""
+    key = key.strip()
+    if not key or len(key) > 128:
+        raise ValueError("Invalid checkout key")
+    async with aiosqlite.connect(DB_NAME) as db:
+        db.row_factory = aiosqlite.Row
+        await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute(
+            "SELECT * FROM transactions WHERE user_id = ? AND idempotency_key = ?", (user_id, key)
+        )
+        order = await cursor.fetchone()
+        if order:
+            return dict(order)
+        await db.execute("INSERT OR IGNORE INTO cancelled_checkout_keys VALUES (?, ?)", (user_id, key))
+        await db.commit()
+    return None
+
+
+async def _checkout_cancelled(conn, user_id: int, key: str) -> bool:
+    cursor = await conn.execute(
+        "SELECT 1 FROM cancelled_checkout_keys WHERE user_id = ? AND idempotency_key = ?", (user_id, key)
+    )
+    return await cursor.fetchone() is not None
 
 
 async def update_transaction_status(tx_id: int, status: str, amount: int = None):
@@ -1113,6 +1191,17 @@ async def update_plan_full(plan_key: str, title: str, price: int, plan_type: str
 
 async def delete_plan(plan_key: str) -> bool:
     async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        rows = await db.execute("SELECT allowed_plans FROM discount_codes WHERE allowed_plans IS NOT NULL")
+        if any(plan_key in _decode_allowed_plans(row[0]) for row in await rows.fetchall()):
+            raise ValueError("ابتدا این پلن را از محدودیت کدهای تخفیف حذف کنید.")
+        pending = await db.execute(
+            """SELECT 1 FROM transactions WHERE type = 'purchase' AND plan_key = ?
+               AND plan_snapshot IS NULL AND status IN ('awaiting_delivery', 'approved', 'failed') LIMIT 1""",
+            (plan_key,),
+        )
+        if await pending.fetchone():
+            raise ValueError("این پلن سفارش قدیمی در انتظار تحویل دارد.")
         cursor = await db.execute("DELETE FROM plans WHERE plan_key = ?", (plan_key,))
         await db.commit()
         return cursor.rowcount == 1
@@ -1125,6 +1214,13 @@ async def get_plan(plan_key: str) -> dict | None:
         cursor = await db.execute("SELECT * FROM plans WHERE plan_key = ?", (plan_key,))
         row = await cursor.fetchone()
     return dict(row) if row else None
+
+
+async def get_order_plan(tx: dict) -> dict | None:
+    """Fulfill the terms saved at checkout, not a later edit to the catalog."""
+    if tx.get("plan_snapshot"):
+        return json.loads(tx["plan_snapshot"]) or None
+    return await get_plan(tx["plan_key"]) if tx.get("plan_key") else None
 
 
 async def update_plan(plan_key: str, title: str, price: int) -> bool:
@@ -1449,10 +1545,11 @@ async def list_transactions(tx_type: str | None, status: str | None,
                        t.payment_state, t.payment_method, t.approval_mode,
                        t.auto_approved_at, t.approved_by, t.refunded_at,
                        t.refund_amount, t.refund_reason, t.refunded_by, t.reject_reason,
-                       u.username, u.first_name, p.title AS plan_title,
+                       u.username, u.first_name,
+                       COALESCE(json_extract(t.plan_snapshot, '$.title'), p.title) AS plan_title,
                        ps.status AS provisioning_status,
                        ps.panel_username AS panel_username,
-                       ps.action AS provisioning_action,
+                       ps.action AS provisioning_action, ps.applied AS provisioning_applied,
                        ps.last_error AS provisioning_error,
                        ps.attempts AS provisioning_attempts,
                        ps.subscription_url AS subscription_url
@@ -1578,6 +1675,7 @@ _SERVICE_FIELDS = {
     "panel_username", "action", "status", "applied", "subscription_url",
     "config_links", "data_limit_bytes", "expire_at", "panel_user_id",
     "attempts", "last_error", "customer_notified", "next_retry_at",
+    "prior_limit", "prior_expire",
 }
 
 
@@ -1622,8 +1720,14 @@ async def update_service_record(transaction_id: int, **fields) -> bool:
     async with aiosqlite.connect(DB_NAME) as db:
         set_parts = [f"{k} = ?" for k in updates]
         params: list = list(updates.values())
+        if updates.get("applied"):
+            # SQLite evaluates RHS expressions against the old row, under the write lock.
+            set_parts.append(
+                "applied_seq = CASE WHEN applied=0 THEN "
+                "(SELECT COALESCE(MAX(applied_seq),0)+1 FROM provisioned_services) ELSE applied_seq END"
+            )
         if fields.get("mark_provisioned"):
-            set_parts.append("provisioned_at = CURRENT_TIMESTAMP")
+            set_parts.append("provisioned_at = COALESCE(provisioned_at, CURRENT_TIMESTAMP)")
         set_parts.append("updated_at = CURRENT_TIMESTAMP")
         params.append(transaction_id)
         cursor = await db.execute(
@@ -1635,17 +1739,24 @@ async def update_service_record(transaction_id: int, **fields) -> bool:
 
 
 async def get_latest_provisioned_service(user_id: int,
-                                         exclude_transaction_id: int | None = None) -> dict | None:
+                                         exclude_transaction_id: int | None = None, *,
+                                         panel_username: str | None = None) -> dict | None:
     """آخرین سرویس ساخته‌شده در پنل برای یک کاربر تلگرام (برای قانون تمدید/افزایش حجم)"""
     sql = (
-        "SELECT * FROM provisioned_services "
-        "WHERE user_id = ? AND status = 'provisioned' AND applied = 1"
+        "SELECT * FROM provisioned_services ps "
+        "WHERE user_id = ? AND status = 'provisioned' AND applied = 1 "
+        "AND EXISTS (SELECT 1 FROM transactions t WHERE t.id = ps.transaction_id "
+        "AND t.user_id = ps.user_id AND t.status = 'provisioned' "
+        "AND t.payment_state IN ('charged','legacy_charged'))"
     )
     params: list = [user_id]
+    if panel_username is not None:
+        sql += " AND ps.panel_username = ?"
+        params.append(panel_username)
     if exclude_transaction_id is not None:
         sql += " AND transaction_id != ?"
         params.append(exclude_transaction_id)
-    sql += " ORDER BY id DESC LIMIT 1"
+    sql += " ORDER BY COALESCE(ps.applied_seq, 0) DESC, ps.id DESC LIMIT 1"
     async with aiosqlite.connect(DB_NAME) as db:
         db.row_factory = aiosqlite.Row
         cursor = await db.execute(sql, params)
@@ -1659,16 +1770,31 @@ async def list_provisioned_services(user_id: int) -> list[dict]:
         db.row_factory = aiosqlite.Row
         cursor = await db.execute(
             """SELECT ps.*, t.plan_key, t.amount, t.status AS tx_status, t.created_at AS tx_created_at,
-                      p.title AS plan_title
+                      COALESCE(json_extract(t.plan_snapshot,'$.title'), p.title) AS plan_title
                FROM provisioned_services ps
-               LEFT JOIN transactions t ON t.id = ps.transaction_id
+               JOIN transactions t ON t.id = ps.transaction_id AND t.user_id = ps.user_id
                LEFT JOIN plans p ON p.plan_key = t.plan_key
                WHERE ps.user_id = ? AND ps.status = 'provisioned' AND ps.applied = 1
-               ORDER BY ps.id DESC""",
+                 AND t.status = 'provisioned' AND t.payment_state IN ('charged','legacy_charged')
+               ORDER BY COALESCE(ps.applied_seq, 0) DESC, ps.id DESC""",
             (user_id,),
         )
         rows = await cursor.fetchall()
     return [dict(r) for r in rows]
+
+
+async def pending_panel_write(user_id: int, tx_id: int) -> dict | None:
+    """An older interrupted write must be reconciled before changing its target."""
+    async with aiosqlite.connect(DB_NAME) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            """SELECT ps.* FROM provisioned_services ps JOIN transactions t ON t.id=ps.transaction_id
+               WHERE ps.user_id=? AND ps.transaction_id!=? AND t.status IN ('approved','failed','refund_pending')
+                 AND (ps.status='uncertain' OR t.status='refund_pending')
+               ORDER BY ps.id LIMIT 1""", (user_id, tx_id),
+        )
+        row = await cursor.fetchone()
+        return dict(row) if row else None
 
 
 async def get_failed_purchases_due(now_ts: int, max_attempts: int, limit: int = 10) -> list[dict]:
@@ -1680,6 +1806,9 @@ async def get_failed_purchases_due(now_ts: int, max_attempts: int, limit: int = 
                FROM transactions t
                JOIN provisioned_services ps ON ps.transaction_id = t.id
                WHERE t.type = 'purchase' AND t.status = 'failed'
+                 AND (json_extract(t.plan_snapshot,'$.plan_key') IS NOT NULL OR
+                      (t.plan_snapshot IS NULL AND EXISTS
+                       (SELECT 1 FROM plans p WHERE p.plan_key = t.plan_key)))
                  AND COALESCE(ps.next_retry_at, 0) <= ?
                  AND ps.attempts < ?
                ORDER BY t.id ASC LIMIT ?""",
@@ -1689,33 +1818,38 @@ async def get_failed_purchases_due(now_ts: int, max_attempts: int, limit: int = 
     return [dict(r) for r in rows]
 
 
-async def requeue_stale_approved_purchases(age_seconds: int, now_ts: int) -> int:
-    """سفارش‌هایی که در وضعیت approved گیر کرده‌اند (مثلاً کرش وسط پردازش) را به failed برمی‌گرداند."""
+async def requeue_stale_approved_purchases(age_seconds: int, now_ts: int, *, busy=None) -> int:
+    """Recover interrupted orders, including legacy approvals without a service row."""
+    recovered = 0
     async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute('BEGIN IMMEDIATE')
         cursor = await db.execute(
-            """SELECT t.id FROM transactions t
-               JOIN provisioned_services ps ON ps.transaction_id = t.id
+            """SELECT t.id, t.user_id FROM transactions t
+               LEFT JOIN provisioned_services ps ON ps.transaction_id = t.id
                WHERE t.type = 'purchase' AND t.status = 'approved'
-                 AND ps.updated_at < datetime('now', ?)""",
-            (f"-{int(age_seconds)} seconds",),
+                 AND (ps.id IS NULL OR ps.updated_at <= datetime(?, 'unixepoch'))""",
+            (now_ts - age_seconds,),
         )
-        ids = [row[0] for row in await cursor.fetchall()]
-        for tx_id in ids:
+        for tx_id, uid in await cursor.fetchall():
+            if busy and busy(uid):
+                continue
             await db.execute(
-                """UPDATE transactions SET status = 'failed'
-                   WHERE id = ? AND type = 'purchase' AND status = 'approved'""",
-                (tx_id,),
+                """INSERT OR IGNORE INTO provisioned_services
+                   (transaction_id, user_id, panel_username) VALUES (?, ?, ?)""",
+                (tx_id, uid, f'tg{uid}_{tx_id}'),
             )
+            await db.execute("UPDATE transactions SET status='failed' WHERE id=?", (tx_id,))
             await db.execute(
                 """UPDATE provisioned_services
-                   SET status = CASE WHEN applied = 1 THEN 'provisioned' ELSE 'failed' END,
+                   SET status = CASE WHEN status = 'uncertain' THEN status ELSE 'failed' END,
                        last_error = COALESCE(last_error, 'زمان پردازش بیش از حد طول کشید'),
                        next_retry_at = ?, updated_at = CURRENT_TIMESTAMP
                    WHERE transaction_id = ?""",
                 (now_ts, tx_id),
             )
+            recovered += 1
         await db.commit()
-    return len(ids)
+    return recovered
 
 
 async def get_panel_settings_row() -> dict | None:
@@ -1790,24 +1924,34 @@ SERVICE_NOTIFICATION_FLAG_COLUMNS = (
 )
 
 
+# A failed or unpaid extension must never hide an earlier settled order.
+_CURRENT_SERVICE_IDS = """
+    SELECT id FROM (
+        SELECT s.id, ROW_NUMBER() OVER (
+            PARTITION BY s.user_id, s.panel_username
+            ORDER BY COALESCE(s.applied_seq, 0) DESC, s.id DESC
+        ) AS position
+        FROM provisioned_services s
+        JOIN transactions t ON t.id = s.transaction_id AND t.user_id = s.user_id
+        WHERE s.status = 'provisioned' AND s.applied = 1 AND s.panel_username != ''
+          AND t.type = 'purchase' AND t.status IN ('provisioned', 'delivered')
+          AND t.payment_state IN ('charged', 'legacy_charged') AND t.refunded_at IS NULL
+    ) WHERE position = 1
+"""
+
+
 async def list_service_notification_targets() -> list[dict]:
     """سرویس‌های قابل بررسی اعلان: سرویس‌های پولی provisioned + سرویس‌های تست active."""
     async with aiosqlite.connect(DB_NAME) as db:
         db.row_factory = aiosqlite.Row
         cursor = await db.execute(
-            """SELECT ps.id, ps.transaction_id, ps.user_id, ps.panel_username,
+            f"""SELECT ps.id, ps.transaction_id, ps.user_id, ps.panel_username,
                       ps.data_limit_bytes, ps.expire_at,
-                      p.title AS plan_title, p.plan_key AS plan_key
+                      COALESCE(json_extract(t.plan_snapshot,'$.title'), p.title) AS plan_title, t.plan_key
                FROM provisioned_services ps
-               LEFT JOIN transactions t ON t.id = ps.transaction_id
+               JOIN transactions t ON t.id = ps.transaction_id
                LEFT JOIN plans p ON p.plan_key = t.plan_key
-               WHERE ps.status = 'provisioned'
-                 AND ps.panel_username IS NOT NULL AND ps.panel_username != ''
-                 AND ps.id = (
-                     SELECT MAX(ps2.id) FROM provisioned_services ps2
-                     WHERE ps2.panel_username = ps.panel_username
-                       AND ps2.status = 'provisioned'
-                 )
+               WHERE ps.id IN ({_CURRENT_SERVICE_IDS})
                ORDER BY ps.id ASC"""
         )
         paid_rows = [dict(r) for r in await cursor.fetchall()]
@@ -1822,7 +1966,7 @@ async def list_service_notification_targets() -> list[dict]:
                       tr.provisioned_at, 'تست رایگان' AS plan_title,
                       'trial' AS plan_key, NULL AS transaction_id, NULL AS id
                FROM trials tr
-               WHERE tr.status = 'active'
+               WHERE tr.status = 'active' AND tr.delivered = 1
                  AND tr.panel_username IS NOT NULL AND tr.panel_username != ''
                ORDER BY tr.telegram_id ASC"""
         )
@@ -1941,22 +2085,9 @@ async def claim_trial_slot(telegram_id: int, data_limit_bytes: int,
                 return {"action": "create", "trial": dict(row)}
 
             status = str(row["status"] or "")
-            if status == "active" and int(row["delivered"] or 0) == 1:
+            if int(row["delivered"] or 0) == 1:
                 await db.commit()
                 return {"action": "already_used", "trial": dict(row)}
-            if status == "active" and int(row["delivered"] or 0) == 0:
-                # سرویس ساخته شده اما ارسال پیام قبلی ناموفق بوده → ارسال مجدد اطلاعات ذخیره‌شده
-                await db.execute(
-                    """UPDATE trials SET status = 'processing', updated_at = CURRENT_TIMESTAMP
-                       WHERE telegram_id = ?""",
-                    (telegram_id,),
-                )
-                cursor = await db.execute(
-                    "SELECT * FROM trials WHERE telegram_id = ?", (telegram_id,)
-                )
-                row = await cursor.fetchone()
-                await db.commit()
-                return {"action": "redeliver", "trial": dict(row)}
             if status == "processing":
                 # اگر پردازش قبلی بیش از ۵ دقیقه معلق مانده (مثلاً کرش)، قفل را آزاد می‌کنیم
                 cursor = await db.execute(
@@ -1970,19 +2101,14 @@ async def claim_trial_slot(telegram_id: int, data_limit_bytes: int,
                 if not stale_row or not int(stale_row["stale"] or 0):
                     await db.commit()
                     return {"action": "in_progress", "trial": dict(row)}
+            # A saved subscription already has a running allowance, even after a crash.
+            if row["subscription_url"]:
                 await db.execute(
-                    """UPDATE trials SET status = 'processing', error = NULL,
-                           data_limit_bytes = ?, duration_hours = ?, connection_limit = ?,
-                           updated_at = CURRENT_TIMESTAMP
-                       WHERE telegram_id = ?""",
-                    (int(data_limit_bytes), int(duration_hours), int(connection_limit), telegram_id),
+                    """UPDATE trials SET status = 'processing', updated_at = CURRENT_TIMESTAMP
+                       WHERE telegram_id = ?""", (telegram_id,),
                 )
-                cursor = await db.execute(
-                    "SELECT * FROM trials WHERE telegram_id = ?", (telegram_id,)
-                )
-                row = await cursor.fetchone()
                 await db.commit()
-                return {"action": "create", "trial": dict(row)}
+                return {"action": "redeliver", "trial": dict(row, status="processing")}
 
             # failed (یا وضعیت ناشناخته): اجازه تلاش مجدد
             await db.execute(
@@ -2008,17 +2134,18 @@ async def claim_trial_slot(telegram_id: int, data_limit_bytes: int,
 async def mark_trial_active(telegram_id: int, *, subscription_url: str,
                             config_links: list, expire_at: int,
                             panel_user_id: int | None = None,
-                            delivered: bool = False) -> None:
+                            delivered: bool = False, sending: bool = False) -> None:
     async with aiosqlite.connect(DB_NAME) as db:
         await db.execute(
             """UPDATE trials
-               SET status = 'active', delivered = ?,
+               SET status = ?, delivered = ?,
                    subscription_url = ?, config_links = ?, expire_at = ?,
                    panel_user_id = ?, error = NULL,
                    provisioned_at = COALESCE(provisioned_at, CURRENT_TIMESTAMP),
                    updated_at = CURRENT_TIMESTAMP
-               WHERE telegram_id = ?""",
-            (1 if delivered else 0, str(subscription_url), json.dumps(config_links, ensure_ascii=False),
+               WHERE telegram_id = ? AND delivered = 0""",
+            ("processing" if sending else "active", int(delivered),
+             str(subscription_url), json.dumps(config_links, ensure_ascii=False),
              int(expire_at or 0), panel_user_id, int(telegram_id)),
         )
         await db.commit()
@@ -2039,9 +2166,9 @@ async def mark_trial_failed(telegram_id: int, error: str) -> None:
     async with aiosqlite.connect(DB_NAME) as db:
         await db.execute(
             """UPDATE trials
-               SET status = 'failed', delivered = 0, error = ?,
-                   updated_at = CURRENT_TIMESTAMP
-               WHERE telegram_id = ?""",
+               SET status = CASE WHEN COALESCE(subscription_url, '') = '' THEN 'failed' ELSE 'active' END,
+                   error = ?, updated_at = CURRENT_TIMESTAMP
+               WHERE telegram_id = ? AND delivered = 0""",
             (str(error or "")[:500], int(telegram_id)),
         )
         await db.commit()
@@ -2270,11 +2397,26 @@ async def manual_adjust_wallet(user_id: int, delta: int,
             raise
 
 
+async def _checkout_plan(conn, plan_key: str, price: int, expected_plan: dict | None) -> str | None:
+    # Must run under the same write lock as the order and hold.
+    cursor = await conn.execute(
+        f"SELECT {_PLAN_JSON} FROM plans WHERE plan_key = ? AND price = ?", (plan_key, price)
+    )
+    row = await cursor.fetchone()
+    if not row or (expected_plan is not None and json.loads(row[0]) != expected_plan):
+        return None
+    return row[0]
+
+
 async def create_purchase_order_with_hold(user_id: int, plan_key: str, amount: int,
                                           original_amount: int | None = None,
                                           discount_code: str | None = None,
                                           discount_amount: int = 0,
-                                          idempotency_key: str | None = None) -> dict:
+                                          idempotency_key: str | None = None,
+                                          renewal_username: str | None = None,
+                                          renewal_source_id: int | None = None,
+                                          expected_amount: int | None = None,
+                                          expected_plan: dict | None = None) -> dict:
     """ثبت سفارش خرید + رزرو مبلغ (هولد) در یک تراکنش اتمیک.
 
     موجودی کیف پول در این مرحله کسر نمی‌شود؛ فقط «قابل‌استفاده» کاهش می‌یابد تا
@@ -2293,6 +2435,9 @@ async def create_purchase_order_with_hold(user_id: int, plan_key: str, amount: i
         await db.execute("BEGIN IMMEDIATE")
         try:
             if idem_key:
+                if await _checkout_cancelled(db, user_id, idem_key):
+                    await db.rollback()
+                    return {"ok": False, "error": "cancelled"}
                 cursor = await db.execute(
                     "SELECT * FROM transactions WHERE user_id = ? AND idempotency_key = ?",
                     (int(user_id), idem_key),
@@ -2310,6 +2455,11 @@ async def create_purchase_order_with_hold(user_id: int, plan_key: str, amount: i
                         "held": int(held or 0),
                         "available": int(balance or 0) - int(held or 0),
                     }
+            original = int(original_amount) if original_amount is not None else amount
+            snapshot = await _checkout_plan(db, plan_key, original, expected_plan)
+            if not snapshot or (expected_amount is not None and expected_amount != amount):
+                await db.rollback()
+                return {"ok": False, "error": "price_changed"}
             balance, held = await _wallet_balance_and_held(db, int(user_id))
             if balance is None:
                 await db.rollback()
@@ -2325,11 +2475,10 @@ async def create_purchase_order_with_hold(user_id: int, plan_key: str, amount: i
                 """INSERT INTO transactions
                    (user_id, amount, type, status, plan_key, original_amount,
                     discount_code, discount_amount, payment_state, payment_method,
-                    idempotency_key)
-                   VALUES (?, ?, 'purchase', 'awaiting_delivery', ?, ?, ?, ?, 'held', 'wallet', ?)""",
-                (int(user_id), amount, plan_key,
-                 int(original_amount) if original_amount is not None else amount,
-                 discount_code, int(discount_amount or 0), idem_key),
+                    idempotency_key, plan_snapshot, renewal_username, renewal_source_id)
+                   VALUES (?, ?, 'purchase', 'awaiting_delivery', ?, ?, ?, ?, 'held', 'wallet', ?, ?, ?, ?)""",
+                (int(user_id), amount, plan_key, original, discount_code, int(discount_amount or 0),
+                 idem_key, snapshot, renewal_username, renewal_source_id),
             )
             tx_id = cursor.lastrowid
             cursor = await db.execute(
@@ -2358,132 +2507,67 @@ async def create_purchase_order_with_hold(user_id: int, plan_key: str, amount: i
             raise
 
 
-async def acquire_order_hold(tx_id: int, user_id: int | None = None,
-                             amount: int | None = None) -> dict:
-    """بازگرداندن/ساخت هولد فعال برای یک سفارش (برای تلاش مجدد پس از آزادسازی).
-
-    اگر سفارش قبلاً به روش قدیمی کسر شده (legacy_charged) یا پرداخت‌شده باشد،
-    هیچ هولد جدیدی ساخته نمی‌شود (already_paid=True). idempotent است.
-    """
-    tx_id = int(tx_id)
-    async with aiosqlite.connect(DB_NAME, isolation_level=None) as db:
-        db.row_factory = aiosqlite.Row
-        await db.execute("BEGIN IMMEDIATE")
-        try:
-            cursor = await db.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,))
-            tx = await cursor.fetchone()
-            if not tx or tx["type"] != "purchase":
-                await db.rollback()
-                return {"ok": False, "error": "not_found"}
-            if tx["status"] == "cancelled" or tx["refunded_at"]:
-                await db.rollback()
-                return {"ok": False, "error": "order_cancelled"}
-            if tx["payment_state"] in ("legacy_charged", "charged"):
-                await db.rollback()
-                return {"ok": True, "already_paid": True, "hold_id": None,
-                        "payment_state": tx["payment_state"]}
-            if tx["payment_state"] == "refunded":
-                await db.rollback()
-                return {"ok": False, "error": "order_cancelled"}
-            cursor = await db.execute(
-                """SELECT * FROM wallet_holds
-                   WHERE transaction_id = ? AND status = 'active' ORDER BY id DESC LIMIT 1""",
-                (tx_id,),
-            )
-            existing_hold = await cursor.fetchone()
-            if existing_hold:
-                await db.rollback()
-                return {"ok": True, "hold_id": int(existing_hold["id"]), "reused": True,
-                        "amount": int(existing_hold["amount"])}
-            uid = int(user_id if user_id is not None else tx["user_id"])
-            hold_amount = int(amount if amount is not None else tx["amount"])
-            balance, held = await _wallet_balance_and_held(db, uid)
-            if balance is None:
-                await db.rollback()
-                return {"ok": False, "error": "user_not_found"}
-            available = int(balance) - int(held)
-            if available < hold_amount:
-                await db.rollback()
-                return {
-                    "ok": False, "error": "insufficient_balance",
-                    "balance": int(balance), "held": int(held), "available": available,
-                }
-            cursor = await db.execute(
-                """INSERT INTO wallet_holds (transaction_id, user_id, amount, status)
-                   VALUES (?, ?, ?, 'active')""",
-                (tx_id, uid, hold_amount),
-            )
-            hold_id = cursor.lastrowid
-            new_held = int(held) + hold_amount
-            await db.execute(
-                "UPDATE transactions SET payment_state = 'held' WHERE id = ?", (tx_id,)
-            )
-            await _insert_wallet_ledger(
-                db, uid, "purchase_hold", 0, hold_amount, int(balance),
-                new_held, tx_id, f"رزرو مجدد مبلغ سفارش #{tx_id}",
-            )
-            await db.commit()
-            return {
-                "ok": True,
-                "hold_id": hold_id,
-                "amount": hold_amount,
-                "balance": int(balance),
-                "held": new_held,
-                "available": int(balance) - new_held,
-            }
-        except Exception:
-            await db.rollback()
-            raise
+async def _ensure_purchase_hold(db, tx) -> bool:
+    """Called only inside the same BEGIN IMMEDIATE that claims the order."""
+    if tx['payment_state'] in ('legacy_charged', 'charged'):
+        return True
+    tx_id, uid, amount = tx['id'], tx['user_id'], tx['amount']
+    hold = await db.execute(
+        "SELECT user_id, amount FROM wallet_holds WHERE transaction_id=? AND status='active'",
+        (tx_id,),
+    )
+    existing = await hold.fetchone()
+    if existing:
+        return existing['user_id'] == uid and existing['amount'] == amount
+    balance, held = await _wallet_balance_and_held(db, uid)
+    if balance is None or amount < 0 or balance - held < amount:
+        return False
+    await db.execute(
+        "INSERT INTO wallet_holds (transaction_id, user_id, amount, status) VALUES (?, ?, ?, 'active')",
+        (tx_id, uid, amount),
+    )
+    await db.execute("UPDATE transactions SET payment_state='held' WHERE id=?", (tx_id,))
+    await _insert_wallet_ledger(db, uid, 'purchase_hold', 0, amount, balance, held + amount,
+                                tx_id, f'رزرو مجدد مبلغ سفارش #{tx_id}')
+    return True
 
 
-async def release_order_hold(tx_id: int, reason: str | None = None) -> dict:
-    """آزادسازی هولد فعال یک سفارش بدون تغییر موجودی کیف پول (idempotent)."""
-    tx_id = int(tx_id)
-    async with aiosqlite.connect(DB_NAME, isolation_level=None) as db:
-        db.row_factory = aiosqlite.Row
-        await db.execute("BEGIN IMMEDIATE")
-        try:
-            cursor = await db.execute(
-                """SELECT * FROM wallet_holds
-                   WHERE transaction_id = ? AND status = 'active' ORDER BY id DESC LIMIT 1""",
-                (tx_id,),
-            )
-            hold = await cursor.fetchone()
-            if not hold:
-                await db.execute(
-                    """UPDATE transactions SET payment_state = 'released'
-                       WHERE id = ? AND payment_state = 'held'""",
-                    (tx_id,),
-                )
-                await db.commit()
-                return {"ok": True, "released": False}
-            uid = int(hold["user_id"])
-            hold_amount = int(hold["amount"])
+async def fail_provisioning(tx_id: int, error: str, attempts: int, next_retry_at: int) -> bool:
+    """Never release backing funds for an applied or still-ambiguous panel write."""
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute('BEGIN IMMEDIATE')
+        claimed = await db.execute(
+            "UPDATE transactions SET status='failed' WHERE id=? AND type='purchase' AND status='approved'",
+            (tx_id,),
+        )
+        if claimed.rowcount != 1:
+            return False
+        await db.execute(
+            """UPDATE provisioned_services SET attempts=?, last_error=?, next_retry_at=?,
+                   status=CASE WHEN status='uncertain' THEN status ELSE 'failed' END,
+                   updated_at=CURRENT_TIMESTAMP WHERE transaction_id=?""",
+            (attempts, error, next_retry_at, tx_id),
+        )
+        hold = await db.execute(
+            """SELECT h.user_id, h.amount FROM wallet_holds h
+               JOIN provisioned_services ps ON ps.transaction_id=h.transaction_id
+               WHERE h.transaction_id=? AND h.status='active'
+                 AND ps.applied=0 AND ps.status!='uncertain'""", (tx_id,),
+        )
+        active = await hold.fetchone()
+        if active:
+            uid, amount = active
             balance, held = await _wallet_balance_and_held(db, uid)
             await db.execute(
-                """UPDATE wallet_holds
-                   SET status = 'released', released_at = CURRENT_TIMESTAMP,
-                       updated_at = CURRENT_TIMESTAMP
-                   WHERE id = ?""",
-                (int(hold["id"]),),
-            )
-            await db.execute(
-                """UPDATE transactions SET payment_state = 'released'
-                   WHERE id = ? AND payment_state = 'held'""",
+                """UPDATE wallet_holds SET status='released', released_at=CURRENT_TIMESTAMP,
+                       updated_at=CURRENT_TIMESTAMP WHERE transaction_id=? AND status='active'""",
                 (tx_id,),
             )
-            new_held = max(0, int(held) - hold_amount)
-            await _insert_wallet_ledger(
-                db, uid, "purchase_release", 0, -hold_amount, int(balance or 0),
-                new_held, tx_id,
-                reason or f"آزادسازی رزرو سفارش #{tx_id}",
-            )
-            await db.commit()
-            return {"ok": True, "released": True, "amount": hold_amount,
-                    "balance": int(balance or 0), "held": new_held}
-        except Exception:
-            await db.rollback()
-            raise
+            await db.execute("UPDATE transactions SET payment_state='released' WHERE id=?", (tx_id,))
+            await _insert_wallet_ledger(db, uid, 'purchase_release', 0, -amount, balance,
+                                        held - amount, tx_id, f'ساخت ناموفق سفارش #{tx_id}: {error[:100]}')
+        await db.commit()
+    return True
 
 
 async def finalize_order_payment(tx_id: int, expected_status: str | None = None,
@@ -2694,12 +2778,81 @@ async def reject_charge_transaction(tx_id: int, reason: str | None = None) -> di
             raise
 
 
+async def claim_manual_delivery(tx_id: int) -> bool:
+    """Claim a funded pending order before contacting Telegram."""
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute(
+            """UPDATE transactions SET status = 'delivering'
+               WHERE id = ? AND type = 'purchase' AND status = 'awaiting_delivery'
+                 AND refunded_at IS NULL
+                 AND (payment_state IN ('legacy_charged', 'charged') OR
+                      (payment_state = 'held' AND EXISTS (
+                          SELECT 1 FROM wallet_holds h WHERE h.transaction_id = transactions.id
+                            AND h.user_id = transactions.user_id AND h.amount = transactions.amount
+                            AND h.status = 'active')))
+                 AND NOT EXISTS (SELECT 1 FROM provisioned_services ps
+                                 WHERE ps.transaction_id = transactions.id
+                                   AND (ps.applied = 1 OR ps.status = 'uncertain'))""",
+            (tx_id,),
+        )
+        await db.commit()
+        return cursor.rowcount == 1
+
+
+async def recover_interrupted_manual_deliveries() -> int:
+    """Only on bot startup: do not infer whether an interrupted send reached Telegram."""
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute(
+            """UPDATE transactions SET status = 'delivery_uncertain'
+               WHERE type = 'purchase' AND (status = 'delivering' OR
+                     (status = 'delivered' AND payment_state = 'held'))"""
+        )
+        await db.commit()
+        return cursor.rowcount
+
+
+async def reconcile_manual_delivery(tx_id: int, delivered: bool) -> bool:
+    """Resolve only an interrupted manual send, without repeating the send itself."""
+    if delivered:
+        tx = await get_transaction(tx_id)
+        if not tx or tx["status"] != "delivery_uncertain":
+            return False
+        result = await finalize_order_payment(tx_id, expected_status="delivery_uncertain",
+                                              new_status="delivered")
+        if not result["ok"] or result.get("already_paid") and tx["payment_state"] == "held":
+            return False
+    elif not await claim_transaction(tx_id, "purchase", "delivery_uncertain", "awaiting_delivery"):
+        return False
+    await add_order_history(tx_id, "manual_reconciled", "admin", actor_username="refund_orders.py",
+                            detail="delivered" if delivered else "not_delivered")
+    return True
+
+
+# A paid extension, an uncertain write, or another user of the same account
+# requires reconciliation; never disable a shared account as a side effect.
+_REFUND_SAFE_PANEL = """
+    COALESCE(ps.status, '') != 'uncertain'
+    AND (COALESCE(ps.applied, 0) = 0 OR (
+         ps.action = 'create' AND ps.user_id = t.user_id
+         AND ps.panel_username = 'tg' || t.user_id || '_' || t.id
+         AND NOT EXISTS (
+            SELECT 1 FROM provisioned_services other
+            JOIN transactions ot ON ot.id = other.transaction_id
+            WHERE other.panel_username = ps.panel_username AND other.transaction_id != t.id
+              AND ot.status != 'cancelled'
+              AND (other.applied = 1 OR other.status = 'uncertain'
+                   OR ot.status IN ('approved', 'provisioned', 'delivered'))
+         )
+    ))
+"""
+
+
 async def find_refund_candidates() -> list[dict]:
-    """سفارش‌های خریدی که پول از کیف پول کسر شده اما تحویل نشده‌اند (نیازمند بازپرداخت دستی)."""
+    """Only charged, unfulfilled orders; never offer an in-progress send or extension."""
     async with aiosqlite.connect(DB_NAME) as db:
         db.row_factory = aiosqlite.Row
         cursor = await db.execute(
-            """SELECT t.id, t.user_id, t.amount, t.plan_key, t.status, t.payment_state,
+            f"""SELECT t.id, t.user_id, t.amount, t.plan_key, t.status, t.payment_state,
                       t.created_at, t.original_amount, t.discount_code, t.discount_amount,
                       u.username, u.first_name,
                       ps.status AS service_status, ps.panel_username,
@@ -2709,7 +2862,8 @@ async def find_refund_candidates() -> list[dict]:
                LEFT JOIN provisioned_services ps ON ps.transaction_id = t.id
                WHERE t.type = 'purchase'
                  AND COALESCE(t.refunded_at, '') = ''
-                 AND t.status NOT IN ('delivered', 'provisioned', 'cancelled')
+                 AND t.status IN ('awaiting_delivery', 'pending', 'failed', 'refund_pending')
+                 AND {_REFUND_SAFE_PANEL}
                  AND (t.payment_state IN ('legacy_charged', 'charged')
                       OR (t.payment_state IS NULL AND t.amount > 0))
                ORDER BY t.id DESC"""
@@ -2720,121 +2874,11 @@ async def find_refund_candidates() -> list[dict]:
 
 async def refund_purchase_order(tx_id: int, admin_username: str | None = None,
                                 reason: str | None = None) -> dict:
-    """لغو/بازپرداخت دستی سفارش (idempotent، اتمیک).
-
-    - اگر هولد فعال باشد: فقط هولد آزاد می‌شود و سفارش cancelled می‌شود (پولی کسر نشده).
-    - اگر قبلاً کسر شده باشد (legacy_charged/charged): مبلغ به کیف پول برگردانده و
-      در دفتر به عنوان refund ثبت می‌شود؛ سفارش cancelled می‌شود.
-    """
-    tx_id = int(tx_id)
-    async with aiosqlite.connect(DB_NAME, isolation_level=None) as db:
-        db.row_factory = aiosqlite.Row
-        await db.execute("BEGIN IMMEDIATE")
-        try:
-            cursor = await db.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,))
-            tx = await cursor.fetchone()
-            if not tx or tx["type"] != "purchase":
-                await db.rollback()
-                return {"ok": False, "error": "not_found"}
-            if tx["refunded_at"] or tx["payment_state"] == "refunded":
-                await db.rollback()
-                return {"ok": True, "already": True,
-                        "refunded_amount": int(tx["refund_amount"] or 0)}
-            if tx["status"] in ("delivered", "provisioned"):
-                await db.rollback()
-                return {"ok": False, "error": "already_delivered"}
-            uid = int(tx["user_id"])
-            balance, held = await _wallet_balance_and_held(db, uid)
-            if balance is None:
-                await db.rollback()
-                return {"ok": False, "error": "user_not_found"}
-            cursor = await db.execute(
-                """SELECT * FROM wallet_holds
-                   WHERE transaction_id = ? AND status = 'active' ORDER BY id DESC LIMIT 1""",
-                (tx_id,),
-            )
-            active_hold = await cursor.fetchone()
-            note = f"سفارش #{tx_id}" + (f" — {reason}" if reason else "")
-            if admin_username:
-                note += f" (ادمین: {admin_username})"
-
-            if active_hold:
-                hold_amount = int(active_hold["amount"])
-                await db.execute(
-                    """UPDATE wallet_holds
-                       SET status = 'released', released_at = CURRENT_TIMESTAMP,
-                           updated_at = CURRENT_TIMESTAMP
-                       WHERE id = ?""",
-                    (int(active_hold["id"]),),
-                )
-                new_held = max(0, int(held) - hold_amount)
-                await _insert_wallet_ledger(
-                    db, uid, "purchase_release", 0, -hold_amount, int(balance),
-                    new_held, tx_id, f"لغو سفارش و آزادسازی رزرو: {note}",
-                )
-                await db.execute(
-                    """UPDATE transactions
-                       SET status = 'cancelled', payment_state = 'released',
-                           refund_amount = 0, refunded_at = CURRENT_TIMESTAMP
-                       WHERE id = ?""",
-                    (tx_id,),
-                )
-                action = "released_hold"
-                credited = 0
-                new_balance = int(balance)
-            elif tx["payment_state"] in ("legacy_charged", "charged",
-                                         None) and int(tx["amount"] or 0) > 0:
-                refund_amount = int(tx["amount"] or 0)
-                new_balance = int(balance) + refund_amount
-                await db.execute(
-                    "UPDATE users SET wallet_balance = wallet_balance + ? WHERE telegram_id = ?",
-                    (refund_amount, uid),
-                )
-                await _insert_wallet_ledger(
-                    db, uid, "refund", refund_amount, 0, new_balance, held, tx_id,
-                    f"بازپرداخت سفارش تحویل‌نشده به کیف پول: {note}",
-                )
-                await db.execute(
-                    """UPDATE transactions
-                       SET status = 'cancelled', payment_state = 'refunded',
-                           refund_amount = ?, refunded_at = CURRENT_TIMESTAMP
-                       WHERE id = ?""",
-                    (refund_amount, tx_id),
-                )
-                action = "refunded"
-                credited = refund_amount
-            else:
-                # سفارش هولدشده‌ای که هولد فعال ندارد (قبلاً آزاد شده) → فقط لغو
-                await db.execute(
-                    """UPDATE transactions
-                       SET status = 'cancelled', payment_state = 'released',
-                           refund_amount = 0, refunded_at = CURRENT_TIMESTAMP
-                       WHERE id = ?""",
-                    (tx_id,),
-                )
-                action = "cancelled"
-                credited = 0
-                new_balance = int(balance)
-
-            # آزادسازی استفاده کد تخفیف متصل به سفارش لغوشده
-            await db.execute(
-                """UPDATE discount_redemptions
-                   SET status = 'released', updated_at = CURRENT_TIMESTAMP
-                   WHERE transaction_id = ? AND status IN ('reserved', 'used')""",
-                (tx_id,),
-            )
-            await db.commit()
-            return {
-                "ok": True,
-                "action": action,
-                "credited": credited,
-                "balance": new_balance,
-                "refunded_amount": credited,
-                "transaction_id": tx_id,
-            }
-        except Exception:
-            await db.rollback()
-            raise
+    """Compatibility for old DB callers. Cleanup requiring a panel must use services."""
+    result = await refund_order_to_wallet(tx_id, admin_username, reason)
+    if result.get("already"):
+        return {**result, "ok": True}
+    return result
 
 
 # ===================== تاریخچه سفارش، تایید خودکار و بازگشت وجه =====================
@@ -2900,6 +2944,7 @@ async def count_auto_approved_for_user(user_id: int, since_ts: int) -> int:
 
 async def claim_purchase_for_approval(tx_id: int, *, auto: bool = False,
                                       instant: bool = False,
+                                      retry: bool = False,
                                       actor_username: str | None = None,
                                       actor_id: int | None = None,
                                       daily_limit: int = 0,
@@ -2922,19 +2967,19 @@ async def claim_purchase_for_approval(tx_id: int, *, auto: bool = False,
             if not tx or tx["type"] != "purchase":
                 await db.rollback()
                 return {"ok": False, "error": "not_found"}
-            if tx["status"] == "approved":
+            if tx["status"] in ("approved", "refund_pending", "delivering", "delivery_uncertain"):
                 await db.rollback()
                 return {"ok": False, "error": "in_progress"}
             if tx["status"] in ("provisioned", "delivered"):
                 await db.rollback()
                 return {"ok": False, "error": "already_done"}
-            if tx["status"] == "failed":
+            if tx["status"] == "failed" and not retry:
                 await db.rollback()
                 return {"ok": False, "error": "failed_use_retry"}
             if tx["status"] == "cancelled" or tx["refunded_at"] or tx["payment_state"] == "refunded":
                 await db.rollback()
                 return {"ok": False, "error": "order_cancelled"}
-            if tx["status"] != "awaiting_delivery":
+            if tx["status"] != ("failed" if retry else "awaiting_delivery"):
                 await db.rollback()
                 return {"ok": False, "error": "invalid_status"}
             if auto and int(daily_limit or 0) > 0 and day_start_ts is not None:
@@ -2949,6 +2994,24 @@ async def claim_purchase_for_approval(tx_id: int, *, auto: bool = False,
                     await db.rollback()
                     return {"ok": False, "error": "daily_limit", "count": count,
                             "daily_limit": int(daily_limit)}
+            if not await _ensure_purchase_hold(db, tx):
+                await db.rollback()
+                return {"ok": False, "error": "insufficient_balance"}
+            await db.execute(
+                """INSERT INTO provisioned_services (transaction_id, user_id, panel_username)
+                   VALUES (?, ?, ?) ON CONFLICT(transaction_id) DO UPDATE SET
+                       next_retry_at=NULL, updated_at=CURRENT_TIMESTAMP""",
+                (tx_id, tx['user_id'], f"tg{tx['user_id']}_{tx_id}"),
+            )
+            if retry:
+                await db.execute("UPDATE transactions SET status='approved' WHERE id=?", (tx_id,))
+                await db.execute(
+                    """INSERT INTO order_history (transaction_id, event, actor_type, detail)
+                       VALUES (?, 'retry_started', ?, ?)""",
+                    (tx_id, 'system' if auto else 'admin', 'auto_retry' if auto else 'manual_retry'),
+                )
+                await db.commit()
+                return {"ok": True, "approval_mode": tx['approval_mode']}
             if instant:
                 approval_mode = "instant"
                 approved_by = "instant_wallet"
@@ -3026,7 +3089,9 @@ async def get_admin_order_messages(transaction_id: int) -> list[dict]:
 
 
 async def refund_order_to_wallet(tx_id: int, admin_username: str | None = None,
-                                 reason: str | None = None) -> dict:
+                                 reason: str | None = None, *,
+                                 begin_cleanup: bool = False,
+                                 disabled_username: str | None = None) -> dict:
     """«عدم ارسال و بازگشت وجه به کیف پول» — اتمیک و دقیقاً یک بار.
 
     - سفارش‌های تحویل‌شده/ساخته‌شده (provisioned/delivered) قابل بازگشت نیستند.
@@ -3056,9 +3121,37 @@ async def refund_order_to_wallet(tx_id: int, admin_username: str | None = None,
             if tx["status"] in ("delivered", "provisioned"):
                 await db.rollback()
                 return {"ok": False, "error": "already_delivered", "status": tx["status"]}
-            if tx["status"] == "approved":
+            if tx["status"] not in ("awaiting_delivery", "failed", "pending", "refund_pending"):
                 await db.rollback()
                 return {"ok": False, "error": "in_progress"}
+
+            # The CLI runs in a separate process. Persist an exclusive cleanup claim before
+            # disabling the panel account; do not hold SQLite's write lock over HTTP.
+            cursor = await db.execute(
+                f"""SELECT ps.applied, ps.panel_username FROM transactions t
+                    LEFT JOIN provisioned_services ps ON ps.transaction_id = t.id
+                    WHERE t.id = ? AND {_REFUND_SAFE_PANEL}""", (tx_id,)
+            )
+            service = await cursor.fetchone()
+            if not service:
+                await db.rollback()
+                return {"ok": False, "error": "reconciliation_required"}
+            if service["applied"]:
+                username = service["panel_username"]
+                if begin_cleanup:
+                    await db.execute(
+                        """UPDATE transactions SET status = 'refund_pending',
+                           refund_reason = COALESCE(?, refund_reason) WHERE id = ?""",
+                        (reason, tx_id),
+                    )
+                    await db.commit()
+                    return {"ok": False, "error": "panel_cleanup_required", "panel_username": username}
+                if tx["status"] != "refund_pending" or username != disabled_username:
+                    await db.rollback()
+                    return {"ok": False, "error": "panel_cleanup_required"}
+            elif tx["status"] == "refund_pending" or disabled_username is not None:
+                await db.rollback()
+                return {"ok": False, "error": "reconciliation_required"}
 
             uid = int(tx["user_id"])
             balance, held = await _wallet_balance_and_held(db, uid)
@@ -3079,7 +3172,7 @@ async def refund_order_to_wallet(tx_id: int, admin_username: str | None = None,
             if admin_username:
                 note += f" (ادمین: {admin_username})"
             payment_state = str(tx["payment_state"] or "").strip().lower()
-            credited = 0
+            credited = released = 0
             new_balance = int(balance)
             new_held = int(held)
 
@@ -3093,9 +3186,9 @@ async def refund_order_to_wallet(tx_id: int, admin_username: str | None = None,
                     (int(active_hold["id"]),),
                 )
                 new_held = max(0, int(held) - hold_amount)
-                credited = paid_amount
+                released = hold_amount
                 await _insert_wallet_ledger(
-                    db, uid, "refund", paid_amount, -hold_amount, new_balance,
+                    db, uid, "refund", released, -hold_amount, new_balance,
                     new_held, tx_id,
                     f"عدم ارسال و بازگشت وجه به کیف پول (آزادسازی رزرو): {note}",
                 )
@@ -3136,7 +3229,7 @@ async def refund_order_to_wallet(tx_id: int, admin_username: str | None = None,
                        refund_amount = ?, refunded_at = CURRENT_TIMESTAMP,
                        refund_reason = ?, refunded_by = ?
                    WHERE id = ?""",
-                (credited, reason, admin_username, tx_id),
+                (credited + released, reason, admin_username, tx_id),
             )
             await db.execute(
                 """UPDATE discount_redemptions
@@ -3144,7 +3237,7 @@ async def refund_order_to_wallet(tx_id: int, admin_username: str | None = None,
                    WHERE transaction_id = ? AND status IN ('reserved', 'used')""",
                 (tx_id,),
             )
-            detail_bits = [f"action={action}", f"credited={credited}"]
+            detail_bits = [f"action={action}", f"credited={credited}", f"released={released}"]
             if reason:
                 detail_bits.append(f"reason={reason}")
             await db.execute(
@@ -3161,7 +3254,8 @@ async def refund_order_to_wallet(tx_id: int, admin_username: str | None = None,
                 "user_id": uid,
                 "amount": paid_amount,
                 "credited": credited,
-                "refunded_amount": credited,
+                "released_amount": released,
+                "refunded_amount": credited + released,
                 "balance": new_balance,
                 "held": new_held,
                 "available": new_balance - new_held,
@@ -3198,9 +3292,19 @@ def _discount_row_to_dict(row) -> dict:
     return d
 
 
+async def _expire_reservations(conn, ttl: int = DISCOUNT_RESERVATION_TTL):
+    await conn.execute(
+        """UPDATE discount_redemptions SET status = 'released', updated_at = CURRENT_TIMESTAMP
+           WHERE status = 'reserved' AND created_at <= datetime('now', ?)""",
+        (f"-{int(ttl)} seconds",),
+    )
+
+
 async def list_discount_codes_with_stats() -> list[dict]:
     async with aiosqlite.connect(DB_NAME) as db:
         db.row_factory = aiosqlite.Row
+        await _expire_reservations(db)
+        await db.commit()
         cursor = await db.execute(
             """SELECT dc.*,
                       (SELECT COUNT(*) FROM discount_redemptions r
@@ -3303,6 +3407,8 @@ async def delete_discount_code(code_id: int) -> bool:
 async def list_discount_redemptions(code_id: int, limit: int = 200) -> list[dict]:
     async with aiosqlite.connect(DB_NAME) as db:
         db.row_factory = aiosqlite.Row
+        await _expire_reservations(db)
+        await db.commit()
         cursor = await db.execute(
             """SELECT r.*, u.username, u.first_name
                FROM discount_redemptions r
@@ -3315,80 +3421,107 @@ async def list_discount_redemptions(code_id: int, limit: int = 200) -> list[dict
     return [dict(r) for r in rows]
 
 
+async def _discount_error(conn, code, user_id, plan_key, now_ts, exclude_id=None):
+    if not code:
+        return "not_found"
+    if not code["is_active"]:
+        return "inactive"
+    if code["expires_at"] and code["expires_at"] <= now_ts:
+        return "expired"
+    allowed = _decode_allowed_plans(code["allowed_plans"])
+    if allowed and plan_key not in allowed:
+        return "plan"
+    cursor = await conn.execute(
+        """SELECT COUNT(*), COALESCE(SUM(user_id = ?), 0) FROM discount_redemptions
+           WHERE code_id = ? AND status IN ('reserved', 'used') AND id IS NOT ?""",
+        (user_id, code["id"], exclude_id),
+    )
+    total, personal = await cursor.fetchone()
+    if code["max_uses"] is not None and total >= code["max_uses"]:
+        return "limit"
+    if personal >= code["per_user_limit"]:
+        return "user_limit"
+    return None
+
+
+async def preview_discount(code_norm: str, user_id: int, plan_key: str, now_ts: int) -> dict:
+    """Quote a discount without claiming a slot. Checkout rechecks it under lock."""
+    async with aiosqlite.connect(DB_NAME) as db:
+        db.row_factory = aiosqlite.Row
+        await _expire_reservations(db)
+        cursor = await db.execute("SELECT * FROM discount_codes WHERE code_norm = ?", (code_norm,))
+        code = await cursor.fetchone()
+        error = await _discount_error(db, code, user_id, plan_key, now_ts)
+        await db.commit()
+    if error:
+        return {"ok": False, "error": error}
+    return {"ok": True, "percent": code["percent"]}
+
+
 async def reserve_discount_redemption(code_norm: str, user_id: int, plan_key: str,
                                       plan_price: int, now_ts: int,
-                                      reservation_ttl_seconds: int = 1800) -> dict:
+                                      reservation_ttl_seconds: int = DISCOUNT_RESERVATION_TTL,
+                                      existing_id: int | None = None) -> dict:
     """رزرو اتمیک یک استفاده از کد تخفیف.
 
     با BEGIN IMMEDIATE همهٔ بررسی‌ها و درج رزرو در یک تراکنش انجام می‌شود تا در
     درخواست‌های هم‌زمان، سقف کل و سقف هر کاربر هرگز رد نشود. رزروهای کهنهٔ
     منقضی‌شده (قدیمی‌تر از TTL) پیش از شمارش آزاد می‌شوند.
     """
-    ttl_mod = f"-{int(reservation_ttl_seconds)} seconds"
     async with aiosqlite.connect(DB_NAME, isolation_level=None) as db:
         db.row_factory = aiosqlite.Row
         await db.execute("BEGIN IMMEDIATE")
         try:
-            await db.execute(
-                """UPDATE discount_redemptions
-                   SET status = 'released', updated_at = CURRENT_TIMESTAMP
-                   WHERE status = 'reserved' AND created_at <= datetime('now', ?)""",
-                (ttl_mod,),
-            )
+            await _expire_reservations(db, reservation_ttl_seconds)
             cursor = await db.execute(
                 "SELECT * FROM discount_codes WHERE code_norm = ?", (code_norm,)
             )
             code = await cursor.fetchone()
-            if not code:
-                await db.rollback()
-                return {"ok": False, "error": "not_found"}
-            if not code["is_active"]:
-                await db.rollback()
-                return {"ok": False, "error": "inactive"}
-            if code["expires_at"] and int(code["expires_at"]) <= int(now_ts):
-                await db.rollback()
-                return {"ok": False, "error": "expired"}
-            allowed = _decode_allowed_plans(code["allowed_plans"])
-            if allowed and plan_key not in allowed:
-                await db.rollback()
-                return {"ok": False, "error": "plan"}
-
-            cursor = await db.execute(
-                """SELECT COUNT(*) FROM discount_redemptions
-                   WHERE code_id = ? AND status IN ('reserved', 'used')""",
-                (code["id"],),
-            )
-            total_used = (await cursor.fetchone())[0]
-            if code["max_uses"] is not None and int(total_used) >= int(code["max_uses"]):
-                await db.rollback()
-                return {"ok": False, "error": "limit"}
-
-            cursor = await db.execute(
-                """SELECT COUNT(*) FROM discount_redemptions
-                   WHERE code_id = ? AND user_id = ? AND status IN ('reserved', 'used')""",
-                (code["id"], user_id),
-            )
-            user_used = (await cursor.fetchone())[0]
-            if int(user_used) >= int(code["per_user_limit"]):
-                await db.rollback()
-                return {"ok": False, "error": "user_limit"}
+            prior = None
+            if existing_id and code:
+                cursor = await db.execute(
+                    """SELECT * FROM discount_redemptions WHERE id = ? AND user_id = ?
+                       AND code_id = ? AND plan_key = ? AND status = 'reserved'""",
+                    (existing_id, user_id, code["id"], plan_key),
+                )
+                prior = await cursor.fetchone()
+            error = await _discount_error(db, code, user_id, plan_key, now_ts,
+                                         prior["id"] if prior else None)
+            if error:
+                await db.commit()
+                return {"ok": False, "error": error}
 
             percent = int(code["percent"])
             original = int(plan_price)
             discount_amount = (original * percent) // 100
             final_amount = max(0, original - discount_amount)
-            cursor = await db.execute(
-                """INSERT INTO discount_redemptions
-                   (code_id, code, user_id, plan_key, status,
-                    original_amount, discount_amount, final_amount)
-                   VALUES (?, ?, ?, ?, 'reserved', ?, ?, ?)""",
-                (code["id"], code["code"], user_id, plan_key,
-                 original, discount_amount, final_amount),
-            )
-            redemption_id = cursor.lastrowid
+            if prior:
+                redemption_id = prior["id"]
+                await db.execute(
+                    """UPDATE discount_redemptions SET original_amount = ?, discount_amount = ?,
+                       final_amount = ?, code = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?""",
+                    (original, discount_amount, final_amount, code["code"], redemption_id),
+                )
+            else:
+                cursor = await db.execute(
+                    """INSERT INTO discount_redemptions
+                       (code_id, code, user_id, plan_key, status,
+                        original_amount, discount_amount, final_amount)
+                       VALUES (?, ?, ?, ?, 'reserved', ?, ?, ?)""",
+                    (code["id"], code["code"], user_id, plan_key,
+                     original, discount_amount, final_amount),
+                )
+                redemption_id = cursor.lastrowid
+                if existing_id:
+                    await db.execute(
+                        """UPDATE discount_redemptions SET status = 'released', updated_at = CURRENT_TIMESTAMP
+                           WHERE id = ? AND user_id = ? AND status = 'reserved'""",
+                        (existing_id, user_id),
+                    )
             await db.commit()
             return {
                 "ok": True,
+                "already": bool(prior),
                 "redemption_id": redemption_id,
                 "code_id": code["id"],
                 "code": code["code"],
@@ -3437,8 +3570,10 @@ async def release_discount_redemption(redemption_id: int,
 async def complete_discounted_purchase(user_id: int, plan_key: str,
                                        plan_price: int, redemption_id: int,
                                        now_ts: int,
-                                       reservation_ttl_seconds: int = 1800,
-                                       idempotency_key: str | None = None) -> dict:
+                                       reservation_ttl_seconds: int = DISCOUNT_RESERVATION_TTL,
+                                       idempotency_key: str | None = None,
+                                       expected_amount: int | None = None,
+                                       expected_plan: dict | None = None) -> dict:
     """ثبت اتمیک سفارش خرید با کد تخفیف + رزرو مبلغ (هولد).
 
     بررسی اعتبار رزرو/کد، بررسی موجودی قابل‌استفاده (با احتساب هولدهای فعال)،
@@ -3455,6 +3590,9 @@ async def complete_discounted_purchase(user_id: int, plan_key: str,
         await db.execute("BEGIN IMMEDIATE")
         try:
             if idem_key:
+                if await _checkout_cancelled(db, user_id, idem_key):
+                    await db.rollback()
+                    return {"ok": False, "error": "cancelled"}
                 cursor = await db.execute(
                     "SELECT * FROM transactions WHERE user_id = ? AND idempotency_key = ?",
                     (int(user_id), idem_key),
@@ -3480,66 +3618,38 @@ async def complete_discounted_purchase(user_id: int, plan_key: str,
                         "held": int(held or 0),
                         "available": int(balance or 0) - int(held or 0),
                     }
+            await _expire_reservations(db, reservation_ttl_seconds)
             cursor = await db.execute(
                 "SELECT * FROM discount_redemptions WHERE id = ? AND user_id = ?",
                 (redemption_id, user_id),
             )
             red = await cursor.fetchone()
             if not red or red["status"] != "reserved":
-                await db.rollback()
+                await db.commit()
                 return {"ok": False, "error": "invalid_redemption"}
-            if reservation_ttl_seconds:
-                cursor = await db.execute(
-                    "SELECT (julianday('now') - julianday(?)) * 86400",
-                    (red["created_at"],),
-                )
-                age_row = await cursor.fetchone()
-                if age_row and age_row[0] is not None and float(age_row[0]) > float(reservation_ttl_seconds):
-                    await db.execute(
-                        """UPDATE discount_redemptions
-                           SET status = 'released', updated_at = CURRENT_TIMESTAMP
-                           WHERE id = ?""",
-                        (redemption_id,),
-                    )
-                    await db.commit()
-                    return {"ok": False, "error": "invalid_redemption"}
-
             cursor = await db.execute(
                 "SELECT * FROM discount_codes WHERE id = ?", (red["code_id"],)
             )
             code = await cursor.fetchone()
-            if not code or not code["is_active"]:
-                await db.execute(
-                    """UPDATE discount_redemptions
-                       SET status = 'released', updated_at = CURRENT_TIMESTAMP
-                       WHERE id = ?""",
-                    (redemption_id,),
-                )
-                await db.commit()
-                return {"ok": False, "error": "inactive"}
-            if code["expires_at"] and int(code["expires_at"]) <= int(now_ts):
-                await db.execute(
-                    """UPDATE discount_redemptions
-                       SET status = 'released', updated_at = CURRENT_TIMESTAMP
-                       WHERE id = ?""",
-                    (redemption_id,),
-                )
-                await db.commit()
-                return {"ok": False, "error": "expired"}
-            if red["plan_key"] != plan_key:
-                await db.execute(
-                    """UPDATE discount_redemptions
-                       SET status = 'released', updated_at = CURRENT_TIMESTAMP
-                       WHERE id = ?""",
-                    (redemption_id,),
-                )
-                await db.commit()
-                return {"ok": False, "error": "plan"}
-
-            percent = int(code["percent"])
+            error = await _discount_error(db, code, user_id, plan_key, now_ts, redemption_id)
             original = int(plan_price)
+            snapshot = await _checkout_plan(db, plan_key, original, expected_plan)
+            percent = int(code["percent"]) if code else 0
             discount_amount = (original * percent) // 100
             final_amount = max(0, original - discount_amount)
+            if red["plan_key"] != plan_key:
+                error = "plan"
+            elif not error and (not snapshot or red["code"] != code["code"]
+                                or original != red["original_amount"] or final_amount != red["final_amount"]
+                                or (expected_amount is not None and expected_amount != final_amount)):
+                error = "invalid_redemption"
+            if error:
+                await db.execute(
+                    """UPDATE discount_redemptions SET status = 'released', updated_at = CURRENT_TIMESTAMP
+                       WHERE id = ?""", (redemption_id,),
+                )
+                await db.commit()
+                return {"ok": False, "error": error}
 
             balance, held = await _wallet_balance_and_held(db, user_id)
             if balance is None:
@@ -3560,10 +3670,10 @@ async def complete_discounted_purchase(user_id: int, plan_key: str,
                 """INSERT INTO transactions
                    (user_id, amount, type, status, plan_key,
                     original_amount, discount_code, discount_amount, payment_state, payment_method,
-                    idempotency_key)
-                   VALUES (?, ?, 'purchase', 'awaiting_delivery', ?, ?, ?, ?, 'held', 'wallet', ?)""",
+                    idempotency_key, plan_snapshot)
+                   VALUES (?, ?, 'purchase', 'awaiting_delivery', ?, ?, ?, ?, 'held', 'wallet', ?, ?)""",
                 (user_id, final_amount, plan_key, original, code["code"],
-                 discount_amount, idem_key),
+                 discount_amount, idem_key, snapshot),
             )
             tx_id = cursor.lastrowid
             cursor = await db.execute(
@@ -3615,32 +3725,21 @@ async def get_broadcast_recipient_ids(audience: str, near_expiry_days: int,
 
     کاربران مسدودشده (bot_blocked) و مسدود از ربات (is_banned) حذف می‌شوند.
     """
-    base = "SELECT u.telegram_id FROM users u WHERE u.is_banned = 0 AND COALESCE(u.bot_blocked, 0) = 0"
+    sql = "SELECT u.telegram_id FROM users u WHERE u.is_banned = 0 AND COALESCE(u.bot_blocked, 0) = 0"
     params: list = []
-    if audience == "all":
-        sql = base + " ORDER BY u.telegram_id ASC"
-    elif audience == "active":
-        sql = base + """ AND EXISTS (
-            SELECT 1 FROM provisioned_services ps
-            WHERE ps.user_id = u.telegram_id AND ps.status = 'provisioned'
-              AND (COALESCE(ps.expire_at, 0) = 0 OR ps.expire_at > ?)
-        ) ORDER BY u.telegram_id ASC"""
-        params = [int(now_ts)]
-    elif audience == "no_service":
-        sql = base + """ AND NOT EXISTS (
-            SELECT 1 FROM provisioned_services ps
-            WHERE ps.user_id = u.telegram_id AND ps.status = 'provisioned'
-        ) ORDER BY u.telegram_id ASC"""
-    elif audience == "expiring":
-        cutoff = int(now_ts) + max(0, int(near_expiry_days)) * 86400
-        sql = base + """ AND EXISTS (
-            SELECT 1 FROM provisioned_services ps
-            WHERE ps.user_id = u.telegram_id AND ps.status = 'provisioned'
-              AND ps.expire_at IS NOT NULL AND ps.expire_at > 0 AND ps.expire_at <= ?
-        ) ORDER BY u.telegram_id ASC"""
-        params = [cutoff]
-    else:
-        return []
+    if audience != "all":
+        services = f"SELECT user_id FROM provisioned_services WHERE id IN ({_CURRENT_SERVICE_IDS})"
+        if audience == "active":
+            services += " AND (COALESCE(expire_at, 0) = 0 OR expire_at > ?)"
+            params.append(int(now_ts))
+        elif audience == "expiring":
+            services += " AND expire_at > 0 AND expire_at <= ?"
+            params.append(int(now_ts) + max(0, int(near_expiry_days)) * 86400)
+        elif audience != "no_service":
+            return []
+        operator = "NOT IN" if audience == "no_service" else "IN"
+        sql += f" AND u.telegram_id {operator} ({services})"
+    sql += " ORDER BY u.telegram_id ASC"
     async with aiosqlite.connect(DB_NAME) as db:
         cursor = await db.execute(sql, params)
         rows = await cursor.fetchall()

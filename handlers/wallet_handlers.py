@@ -15,7 +15,8 @@ import database as db
 import menu_service
 from config import ADMIN_IDS, format_toman
 from callback_data import ChargeDecisionCallback
-from handlers.dynamic_handlers import render_legacy_menu_view
+from handlers.admin_input import bind_prompt, matches_prompt
+from handlers.dynamic_handlers import _release_purchase_draft, render_legacy_menu_view
 from keyboards.admin_kb import get_charge_decision_kb, get_charge_reject_reason_kb
 from states import WalletStates, AdminApproveStates, AdminRejectStates
 from filters import IsAdmin
@@ -27,7 +28,8 @@ router = Router(name="wallet_handlers")
 # ===================== نمایش کیف پول =====================
 
 @router.callback_query(F.data == "menu_wallet")
-async def cb_wallet_menu(callback: CallbackQuery, bot: Bot):
+async def cb_wallet_menu(callback: CallbackQuery, bot: Bot, state: FSMContext):
+    await _release_purchase_draft(callback, state)
     # مسیر قدیمی (دکمه‌های پیام‌های قبلی)؛ نمای زیرمنوی داینامیک کیف پول از دیتابیس
     first_name = callback.from_user.first_name or ""
     text, markup = await render_legacy_menu_view("menu_wallet", first_name, callback.from_user.id, bot)
@@ -39,6 +41,7 @@ async def cb_wallet_menu(callback: CallbackQuery, bot: Bot):
 
 @router.callback_query(F.data == "start_charge")
 async def cb_start_charge(callback: CallbackQuery, state: FSMContext):
+    await _release_purchase_draft(callback, state)
     text = await menu_service.text("charge_info_text")
     await callback.message.edit_text(text, reply_markup=await menu_service.back_to_main_markup())
     await state.set_state(WalletStates.waiting_receipt)
@@ -97,20 +100,23 @@ async def cb_reject_charge(callback: CallbackQuery, callback_data: ChargeDecisio
     if tx["status"] != "pending":
         await callback.answer("این تراکنش قبلاً پردازش شده است.", show_alert=True)
         return
-    await state.update_data(tx_id=callback_data.tx_id)
-    await state.set_state(AdminRejectStates.waiting_reason)
     prompt = await menu_service.text("charge_reject_reason_prompt_text")
     skip_label = await menu_service.get_template("btn_charge_reject_skip")
-    await callback.message.answer(
+    sent = await callback.message.answer(
         prompt,
         reply_markup=get_charge_reject_reason_kb(callback_data.tx_id, skip_label),
     )
+    await bind_prompt(state, AdminRejectStates.waiting_reason, sent, tx_id=callback_data.tx_id)
     await callback.answer()
 
 
 @router.callback_query(ChargeDecisionCallback.filter(F.action == "reject_skip"), IsAdmin())
 async def cb_reject_charge_skip(callback: CallbackQuery, callback_data: ChargeDecisionCallback,
                                 bot: Bot, state: FSMContext):
+    if (await state.get_state() != AdminRejectStates.waiting_reason.state
+            or (await state.get_data()).get("tx_id") != callback_data.tx_id):
+        await callback.answer("درخواست رد فیش منقضی شده است.", show_alert=True)
+        return
     try:
         await services.reject_charge(bot, callback_data.tx_id, reason=None)
     except services.ServiceError as e:
@@ -132,13 +138,15 @@ async def cb_reject_charge_skip(callback: CallbackQuery, callback_data: ChargeDe
 @router.message(AdminRejectStates.waiting_reason, F.text)
 async def process_reject_charge_reason(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
+    if not await matches_prompt(message, data):
+        return
     tx_id = data.get("tx_id")
     await state.clear()
     if not tx_id:
         await message.answer("❌ تراکنش مشخص نیست.")
         return
     raw = (message.text or "").strip()
-    if raw.startswith("/") or raw in ("-", "skip", "بدون دلیل"):
+    if raw in ("-", "skip", "بدون دلیل"):
         reason = None
     else:
         reason = raw[:300] or None
@@ -168,15 +176,16 @@ async def cb_approve_charge_start(callback: CallbackQuery, callback_data: Charge
         await callback.answer("این تراکنش قبلاً پردازش شده است.", show_alert=True)
         return
 
-    await state.update_data(tx_id=callback_data.tx_id)
-    await state.set_state(AdminApproveStates.waiting_amount)
-    await callback.message.answer(f"💵 لطفاً مبلغ فیش (تومان) برای تراکنش شماره {callback_data.tx_id} را وارد کنید:")
+    sent = await callback.message.answer(f"💵 لطفاً مبلغ فیش (تومان) برای تراکنش شماره {callback_data.tx_id} را وارد کنید:")
+    await bind_prompt(state, AdminApproveStates.waiting_amount, sent, tx_id=callback_data.tx_id)
     await callback.answer()
 
 
 @router.message(AdminApproveStates.waiting_amount, F.text.regexp(r"^\d+$"))
 async def process_approve_amount(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
+    if not await matches_prompt(message, data):
+        return
     tx_id = data.get("tx_id")
     amount = int(message.text)
 

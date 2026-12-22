@@ -19,7 +19,7 @@ import database as db
 import discounts
 import menu_service
 from callback_data import DynamicBackCallback, DynamicMenuCallback
-from states import PurchaseStates
+from states import PurchaseStates, WalletStates
 
 router = Router(name="dynamic_handlers")
 logger = logging.getLogger(__name__)
@@ -145,7 +145,8 @@ async def _release_purchase_draft(callback: CallbackQuery, state: FSMContext | N
         data = await state.get_data()
     except Exception:
         return
-    if (current in (PurchaseStates.confirm.state, PurchaseStates.waiting_discount_code.state)
+    if (current in (PurchaseStates.confirm.state, PurchaseStates.waiting_discount_code.state,
+                    PurchaseStates.renew.state, WalletStates.waiting_receipt.state)
             or (isinstance(data, dict) and data.get("discount"))):
         await discounts.release_from_state(state, callback.from_user.id)
         try:

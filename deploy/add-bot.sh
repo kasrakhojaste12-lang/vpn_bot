@@ -48,11 +48,9 @@ install -d -m 750 -o "$NAME" -g "$NAME" "$BOT_DIR/data" "$BOT_DIR/backups" "$BOT
 
 echo "==> Cloning application code"
 sudo -u "$NAME" env HOME="$BOT_DIR" GIT_TERMINAL_PROMPT=0 git clone --depth 1 "$REPO" "$BOT_DIR/app"
-if [ ! -f "$BOT_DIR/app/config.example.py" ]; then
-  echo "ERROR: cloned repo has no config.example.py; adjust this bot manually." >&2
-  exit 1
+if [ ! -f "$BOT_DIR/app/config.py" ]; then
+  install -m 640 -o "$NAME" -g "$NAME" "$BOT_DIR/app/config.example.py" "$BOT_DIR/app/config.py"
 fi
-install -m 640 -o "$NAME" -g "$NAME" "$BOT_DIR/app/config.example.py" "$BOT_DIR/app/config.py"
 
 echo "==> Creating placeholder .env (mode 600)"
 if [ -f "$BOT_DIR/app/.env.example" ]; then

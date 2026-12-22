@@ -13,7 +13,8 @@ import logging
 from datetime import datetime, timezone
 
 from aiogram import Router, F, Bot
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import CommandStart
+from aiogram.fsm.context import FSMContext
 from aiogram.types import Message, CallbackQuery
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
@@ -25,7 +26,7 @@ from config import (
     ADMIN_IDS, REFERRAL_BONUS_COUNT, REFERRAL_BONUS_DESCRIPTION, format_toman
 )
 from defaults import NEW_USER_NOTIFY_SETTING_KEY
-from handlers.dynamic_handlers import render_dynamic_item, render_support_view
+from handlers.dynamic_handlers import _release_purchase_draft, render_dynamic_item, render_support_view
 from keyboards.admin_kb import get_referral_send_config_kb
 
 logger = logging.getLogger(__name__)
@@ -95,8 +96,8 @@ async def cmd_start(message: Message, bot: Bot):
     args = message.text.split(maxsplit=1)
     if len(args) > 1 and args[1].startswith("ref_"):
         try:
-            ref_id = int(args[1].replace("ref_", ""))
-            if ref_id != telegram_id:
+            ref_id = int(args[1][4:])
+            if 0 < ref_id < 2**63 and ref_id != telegram_id:
                 referred_by = ref_id
         except ValueError:
             referred_by = None
@@ -107,6 +108,7 @@ async def cmd_start(message: Message, bot: Bot):
         username=username,
         first_name=first_name,
         referred_by=referred_by,
+        referral_target=REFERRAL_BONUS_COUNT,
     )
 
     if user["is_banned"]:
@@ -116,23 +118,8 @@ async def cmd_start(message: Message, bot: Bot):
     if is_new_user:
         await _notify_admins_new_user(message, bot, user)
 
-    # اگر کاربر جدید بود و از طریق دعوت آمده، شمارنده دعوت‌کننده را افزایش بده
-    if is_new_user and referred_by:
-        inviter = await db.get_user(referred_by)
-        if inviter and not inviter["is_banned"]:
-            new_count = await db.increment_invite_count(referred_by)
-            if new_count >= REFERRAL_BONUS_COUNT:
-                # اطلاع به ادمین برای ارسال دستی جایزه دعوت
-                await bot.send_message(
-                    chat_id=ADMIN_IDS[0] if ADMIN_IDS else referred_by,
-                    text=(
-                        f"🎉 کاربر <code>{referred_by}</code> موفق به دعوت "
-                        f"{REFERRAL_BONUS_COUNT} نفر شد!\n"
-                        f"لطفاً جایزه ({REFERRAL_BONUS_DESCRIPTION}) را برایش ارسال کنید."
-                    ),
-                    reply_markup=get_referral_send_config_kb(referred_by),
-                )
-                await db.reset_invite_count(referred_by)
+    if user.get("referred_by"):
+        await notify_pending_rewards(bot, telegram_id)
 
     # عضویت اجباری کانال: ادمین‌ها همیشه مجاز هستند و در صورت خاموش بودن قابلیت
     # هیچ بررسی/درخواست اضافه‌ای ارسال نمی‌شود. ثبت کاربر، کد دعوت و اعلان کاربر
@@ -154,21 +141,34 @@ async def cmd_start(message: Message, bot: Bot):
     await message.answer(menu_text, reply_markup=menu_kb)
 
 
-# ===================== راهنما (/help) =====================
-
-@router.message(Command("help"))
-async def cmd_help(message: Message):
-    _menu_text, menu_kb = await menu_service.main_menu_view(message.from_user.first_name or "")
-    await message.answer(
-        await menu_service.text("help_text", first_name=menu_service.safe_first_name(message.from_user.first_name)),
-        reply_markup=menu_kb,
-    )
+async def notify_pending_rewards(bot: Bot, invitee_id: int | None = None):
+    """Retry notices lost to Telegram outages on /start and on admin panel entry."""
+    try:
+        for reward in await db.pending_referral_rewards(invitee_id):
+            inviter = reward["inviter_id"]
+            for admin in config.ADMIN_IDS:
+                try:
+                    await bot.send_message(
+                        chat_id=admin,
+                        text=(f"🎉 کاربر <code>{inviter}</code> موفق به دعوت "
+                              f"{REFERRAL_BONUS_COUNT} نفر شد!\n"
+                              f"لطفاً جایزه ({html.escape(REFERRAL_BONUS_DESCRIPTION)}) را برایش ارسال کنید."),
+                        reply_markup=get_referral_send_config_kb(inviter, reward["invitee_id"]),
+                    )
+                except Exception:
+                    logger.warning("ارسال اعلان جایزه به ادمین %s ناموفق بود", admin)
+                    continue
+                await db.mark_reward_notified(reward["invitee_id"])
+                break
+    except Exception:
+        logger.exception("ثبت ارسال اعلان جایزه دعوت ناموفق بود")
 
 
 # ===================== بازگشت به منوی اصلی =====================
 
 @router.callback_query(F.data == "back_to_main")
-async def cb_back_to_main(callback: CallbackQuery):
+async def cb_back_to_main(callback: CallbackQuery, state: FSMContext):
+    await _release_purchase_draft(callback, state)
     menu_text, menu_kb = await menu_service.main_menu_view(callback.from_user.first_name or "")
     await callback.message.edit_text(menu_text, reply_markup=menu_kb)
     await callback.answer()
@@ -195,7 +195,8 @@ async def build_my_services_message(user_id: int) -> str:
 
 
 @router.callback_query(F.data == "menu_my_services")
-async def cb_my_services(callback: CallbackQuery):
+async def cb_my_services(callback: CallbackQuery, state: FSMContext):
+    await _release_purchase_draft(callback, state)
     text = await build_my_services_message(callback.from_user.id)
     await callback.message.edit_text(text, reply_markup=await menu_service.back_to_main_markup())
     await callback.answer()
@@ -204,7 +205,8 @@ async def cb_my_services(callback: CallbackQuery):
 # ===================== آموزش اتصال (مسیر قدیمی) =====================
 
 @router.callback_query(F.data == "menu_tutorial")
-async def cb_tutorial(callback: CallbackQuery):
+async def cb_tutorial(callback: CallbackQuery, state: FSMContext):
+    await _release_purchase_draft(callback, state)
     # مسیر قدیمی (دکمه‌های پیام‌های قبلی)؛ متن از جدول متن‌های ربات خوانده می‌شود
     text = await menu_service.text("tutorial_text")
     await callback.message.edit_text(text, reply_markup=await menu_service.back_to_main_markup())
@@ -214,7 +216,8 @@ async def cb_tutorial(callback: CallbackQuery):
 # ===================== پشتیبانی (مسیر قدیمی) =====================
 
 @router.callback_query(F.data == "menu_support")
-async def cb_support(callback: CallbackQuery, bot: Bot):
+async def cb_support(callback: CallbackQuery, bot: Bot, state: FSMContext):
+    await _release_purchase_draft(callback, state)
     # مسیر قدیمی (دکمه‌های پیام‌های قبلی)؛ همان نمای گزینه «پشتیبانی» منوی اصلی
     text, markup = await render_support_view(callback.from_user.first_name or "", callback.from_user.id, bot)
     await callback.message.edit_text(text, reply_markup=markup)
@@ -224,7 +227,8 @@ async def cb_support(callback: CallbackQuery, bot: Bot):
 # ===================== دعوت دوستان (مسیر قدیمی) =====================
 
 @router.callback_query(F.data == "menu_invite")
-async def cb_invite(callback: CallbackQuery, bot: Bot):
+async def cb_invite(callback: CallbackQuery, bot: Bot, state: FSMContext):
+    await _release_purchase_draft(callback, state)
     # مسیر قدیمی (دکمه‌های پیام‌های قبلی)؛ گزینه داینامیک «دعوت دوستان» را رندر می‌کند
     first_name = callback.from_user.first_name or ""
     item = await db.get_menu_item_by_legacy_key("menu_invite")

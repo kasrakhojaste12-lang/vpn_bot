@@ -139,7 +139,22 @@ async def _deliver_trial_message(bot, telegram_id: int, first_name: str, trial: 
     )
 
 
+# A slow live send must not be mistaken for an abandoned database claim after 5 minutes.
+_in_flight: set[int] = set()
+
+
 async def request_trial(bot, telegram_id: int, first_name: str = "") -> dict:
+    telegram_id = int(telegram_id)
+    if telegram_id in _in_flight:
+        return {"status": "in_progress"}
+    _in_flight.add(telegram_id)
+    try:
+        return await _request_trial(bot, telegram_id, first_name)
+    finally:
+        _in_flight.discard(telegram_id)
+
+
+async def _request_trial(bot, telegram_id: int, first_name: str) -> dict:
     """پردازش کامل درخواست تست رایگان.
 
     خروجی: {"status": "success"|"disabled"|"already_used"|"in_progress"|
@@ -166,33 +181,7 @@ async def request_trial(bot, telegram_id: int, first_name: str = "") -> dict:
         return {"status": "in_progress", "trial": trial}
 
     if action == "redeliver":
-        try:
-            await _deliver_trial_message(bot, telegram_id, first_name, trial)
-        except Exception as exc:
-            if _looks_blocked(exc):
-                try:
-                    await db.mark_bot_blocked(telegram_id, "blocked_trial_delivery")
-                except Exception:
-                    pass
-            logger.warning(
-                "ارسال مجدد تست رایگان به کاربر %s ناموفق بود: %s",
-                telegram_id, type(exc).__name__,
-            )
-            # برگرداندن وضعیت به active/delivered=0 تا کلیک بعدی دوباره تلاش کند
-            try:
-                await db.mark_trial_active(
-                    telegram_id,
-                    subscription_url=str(trial.get("subscription_url") or ""),
-                    config_links=json.loads(trial.get("config_links") or "[]") if trial.get("config_links") else [],
-                    expire_at=int(trial.get("expire_at") or 0),
-                    panel_user_id=trial.get("panel_user_id"),
-                    delivered=False,
-                )
-            except Exception:
-                pass
-            return {"status": "delivery_failed", "trial": trial}
-        await db.mark_trial_delivered(telegram_id)
-        return {"status": "success", "trial": await db.get_trial(telegram_id)}
+        return await _send_claimed_trial(bot, telegram_id, first_name, trial)
 
     username = db.trial_panel_username(telegram_id)
     expire_at_target = int(time.time()) + duration_hours * 3600
@@ -207,21 +196,7 @@ async def request_trial(bot, telegram_id: int, first_name: str = "") -> dict:
         except PasarGuardNotFound:
             existing = None
 
-        if existing:
-            # تلاش نیمه‌کاره قبلی: همان کاربر پنل دوباره تنظیم و مصرفش صفر می‌شود
-            updated = await client.modify_user(
-                username,
-                data_limit=data_limit_bytes,
-                expire=expire_at_target,
-                status="active",
-                hwid_limit=hwid_limit,
-            )
-            try:
-                await client.reset_usage(username)
-            except PasarGuardError as exc:
-                logger.info("ریست مصرف تست %s ناموفق بود: %s", username, exc.message)
-            account = updated or await client.get_user(username)
-        else:
+        if not existing:
             try:
                 account = await client.create_user(
                     username,
@@ -231,17 +206,19 @@ async def request_trial(bot, telegram_id: int, first_name: str = "") -> dict:
                     hwid_limit=hwid_limit,
                 )
             except PasarGuardError as exc:
-                if exc.status == 409:
-                    updated = await client.modify_user(
-                        username,
-                        data_limit=data_limit_bytes,
-                        expire=expire_at_target,
-                        status="active",
-                        hwid_limit=hwid_limit,
-                    )
-                    account = updated or await client.get_user(username)
-                else:
+                if exc.status != 409:
                     raise
+                existing = await client.get_user(username)
+        if existing:
+            # A partial account is not a fresh trial until its usage reset succeeds.
+            account = await client.modify_user(
+                username,
+                data_limit=data_limit_bytes,
+                expire=expire_at_target,
+                status="active",
+                hwid_limit=hwid_limit,
+            )
+            await client.reset_usage(username)
         if not account:
             account = await client.get_user(username)
 
@@ -265,7 +242,7 @@ async def request_trial(bot, telegram_id: int, first_name: str = "") -> dict:
             config_links=raw_links,
             expire_at=expire_at_actual,
             panel_user_id=account.get("id"),
-            delivered=False,
+            sending=True,
         )
     except PasarGuardError as exc:
         logger.warning("ساخت تست رایگان برای کاربر %s ناموفق بود: %s", telegram_id, exc.message)
@@ -277,9 +254,12 @@ async def request_trial(bot, telegram_id: int, first_name: str = "") -> dict:
         return {"status": "error", "error": "internal_error"}
 
     # ---------- تحویل به کاربر ----------
-    trial = await db.get_trial(telegram_id)
+    return await _send_claimed_trial(bot, telegram_id, first_name, await db.get_trial(telegram_id))
+
+
+async def _send_claimed_trial(bot, telegram_id: int, first_name: str, trial: dict) -> dict:
     try:
-        await _deliver_trial_message(bot, telegram_id, first_name, trial or {})
+        await _deliver_trial_message(bot, telegram_id, first_name, trial)
     except Exception as exc:
         if _looks_blocked(exc):
             try:
@@ -290,7 +270,8 @@ async def request_trial(bot, telegram_id: int, first_name: str = "") -> dict:
             "ارسال پیام تست رایگان به کاربر %s ناموفق بود: %s",
             telegram_id, type(exc).__name__,
         )
-        return {"status": "delivery_failed", "trial": trial}
+        await db.mark_trial_failed(telegram_id, f"delivery:{type(exc).__name__}")
+        return {"status": "delivery_failed", "trial": await db.get_trial(telegram_id)}
 
     await db.mark_trial_delivered(telegram_id)
     return {"status": "success", "trial": await db.get_trial(telegram_id)}

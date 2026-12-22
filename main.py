@@ -11,12 +11,12 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
-from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.fsm.storage.memory import MemoryStorage, SimpleEventIsolation
 
 import config
 import broadcast
 from config import BOT_TOKEN
-from database import init_db
+import database as db
 from middlewares import BanCheckMiddleware, MembershipGateMiddleware
 from webapp import start_webapp
 
@@ -41,12 +41,13 @@ logger = logging.getLogger(__name__)
 
 
 async def main():
-    if not BOT_TOKEN or BOT_TOKEN == "PUT_YOUR_BOT_TOKEN_HERE":
+    if not BOT_TOKEN or BOT_TOKEN.endswith("PUT_YOUR_BOT_TOKEN_HERE"):
         logger.critical("BOT_TOKEN تنظیم نشده است. فایل .env.example را به .env کپی کنید و BOT_TOKEN را قرار دهید.")
         raise SystemExit(1)
 
     # مقداردهی اولیه دیتابیس (ساخت جداول و انتقال منو/متن‌های پیش‌فرض در صورت نیاز)
-    await init_db()
+    await db.init_db()
+    await db.recover_interrupted_manual_deliveries()
     # پیام‌های همگانی ناتمام از اجرای قبلی را ناموفق علامت می‌زنیم (از ارسال دوباره جلوگیری می‌شود)
     try:
         await broadcast.fail_interrupted_on_startup()
@@ -63,7 +64,7 @@ async def main():
         session=session,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
-    dp = Dispatcher(storage=MemoryStorage())
+    dp = Dispatcher(storage=MemoryStorage(), events_isolation=SimpleEventIsolation())
 
     # ثبت میان‌افزار بررسی بن (روی همه پیام‌ها و کال‌بک‌ها)
     dp.message.middleware(BanCheckMiddleware())
@@ -123,7 +124,7 @@ async def main():
     broadcast.manager.ensure_worker(bot)
 
     # حذف وبهوک احتمالی و شروع Polling
-    await bot.delete_webhook(drop_pending_updates=True)
+    await bot.delete_webhook(drop_pending_updates=False)
     logging.info("🤖 ربات با موفقیت استارت شد...")
     try:
         await dp.start_polling(bot)

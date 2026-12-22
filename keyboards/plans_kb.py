@@ -50,12 +50,12 @@ async def get_category_plans_kb(category: str) -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
-def get_confirm_purchase_kb(plan_key: str) -> InlineKeyboardMarkup:
+def get_confirm_purchase_kb(quote_token: str) -> InlineKeyboardMarkup:
     """تایید نهایی خرید یک پلن مشخص"""
     builder = InlineKeyboardBuilder()
     builder.button(
         text="✅ تایید و پرداخت از کیف پول",
-        callback_data=ConfirmPurchaseCallback(key=plan_key).pack()
+        callback_data=ConfirmPurchaseCallback(key=quote_token).pack()
     )
     builder.button(text="🔙 انصراف", callback_data="menu_buy")
     builder.adjust(1)

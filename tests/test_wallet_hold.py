@@ -16,6 +16,8 @@ import services
 from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramForbiddenError
+from aiogram.methods import SendMessage
 from tests.mock_pasarguard import MockPasarguardServer
 
 try:
@@ -168,7 +170,7 @@ class WalletHoldFlowTests(WalletPanelFlowBase):
         self.assertEqual(len([r for r in rows if r["type"] == "purchase_charge"]), 1)
 
     async def _raise_send_error(self, *args, **kwargs):
-        raise RuntimeError("blocked")
+        raise TelegramForbiddenError(method=SendMessage(chat_id=args[0], text=args[1]), message="blocked")
 
     async def test_simultaneous_purchases_prevent_double_spend(self):
         uid = 9104
@@ -327,16 +329,21 @@ class WalletHoldFlowTests(WalletPanelFlowBase):
         tx_id = await services.buy_plan(self.tg_bot, uid, "vol_30")
         res = await db.refund_purchase_order(tx_id, reason="لغو توسط ادمین")
         self.assertTrue(res["ok"])
-        self.assertEqual(res["action"], "released_hold")
+        self.assertEqual(res["action"], "refunded_hold")
         self.assertEqual(res["credited"], 0)
+        self.assertEqual(res["released_amount"], self.price)
+        self.assertEqual(res["refunded_amount"], self.price)
+        ledger, _ = await db.list_wallet_ledger(uid)
+        self.assertEqual((ledger[0]['type'], ledger[0]['hold_amount']), ('refund', -self.price))
+        self.assertEqual(ledger[0]['balance_after'], 100000)
         self.assertEqual((await db.get_user(uid))["wallet_balance"], 100000)
         summary = await db.get_wallet_summary(uid)
         self.assertEqual(summary["held"], 0)
         self.assertEqual(summary["available"], 100000)
         tx = await db.get_transaction(tx_id)
         self.assertEqual(tx["status"], "cancelled")
-        self.assertEqual(tx["payment_state"], "released")
-        self.assertEqual(tx["refund_amount"], 0)
+        self.assertEqual(tx["payment_state"], "refunded")
+        self.assertEqual(tx["refund_amount"], self.price)
         # تلاش برای تایید سفارش لغوشده رد می‌شود و پولی کسر نمی‌شود
         with self.assertRaises(provisioning.ProvisioningError):
             await provisioning.approve_purchase(self.tg_bot, tx_id)

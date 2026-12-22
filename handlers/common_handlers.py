@@ -79,6 +79,16 @@ async def cmd_start_any_state(message: Message, state: FSMContext, bot: Bot):
     await user_handlers.cmd_start(message, bot)
 
 
+@router.message(Command("help"))
+async def cmd_help(message: Message, state: FSMContext):
+    await _clear_user_state(state, message.from_user.id)
+    markup = await menu_service.build_main_menu_markup()
+    await message.answer(
+        await menu_service.text("help_text", first_name=menu_service.safe_first_name(message.from_user.first_name)),
+        reply_markup=markup,
+    )
+
+
 # ===================== /buy =====================
 
 @router.message(Command("buy"))

@@ -570,7 +570,9 @@ class RefundBotFlowTests(AutoRefundBase):
             self.rbot, tx_id, admin_username="adminA", reason="درخواست کاربر"
         )
         self.assertEqual(result["action"], "refunded_hold")
-        self.assertEqual(result["credited"], final_amount)
+        self.assertEqual(result["credited"], 0)
+        self.assertEqual(result["released_amount"], final_amount)
+        self.assertEqual(result["refunded_amount"], final_amount)
         tx_after = await db.get_transaction(tx_id)
         self.assertEqual(tx_after["status"], "cancelled")
         self.assertEqual(tx_after["refund_amount"], final_amount)
@@ -713,8 +715,12 @@ class RefundBotFlowTests(AutoRefundBase):
             tx2, status="failed", applied=1, panel_username=shared, action="extend",
             last_error="delivery failed",
         )
-        res2 = await services.refund_order_to_wallet(self.rbot, tx2, admin_username="adminC")
-        self.assertEqual(res2["panel_cleanup"], "skipped")
+        # Refunding an applied extension without reversing it would grant unpaid traffic.
+        with self.assertRaises(services.RefundError) as rejected:
+            await services.refund_order_to_wallet(self.rbot, tx2, admin_username="adminC")
+        self.assertEqual(rejected.exception.code, "reconciliation_required")
+        self.assertEqual((await db.get_user(uid))["wallet_balance"], 50000)
+        self.assertIsNone((await db.get_transaction(tx2))["refunded_at"])
         self.assertEqual(self.state.users[shared]["status"], "active")
         history2 = await db.list_order_history(tx2)
         self.assertFalse(any(h["event"] == "panel_cleanup" for h in history2))

@@ -39,6 +39,7 @@ import logging
 import re
 import time
 from datetime import datetime
+from weakref import WeakValueDictionary
 
 import config
 import database as db
@@ -61,6 +62,13 @@ GB = 1024 ** 3
 MB = 1024 ** 2
 
 STALE_APPROVED_SECONDS = 180
+
+# A lock on an order alone cannot serialize changes to the same subscription.
+_user_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+
+
+def user_lock(user_id: int) -> asyncio.Lock:
+    return _user_locks.setdefault(int(user_id), asyncio.Lock())
 
 PANEL_STATUS_LABELS = {
     "active": "فعال",
@@ -516,7 +524,8 @@ async def approve_purchase(bot, tx_id: int, *, auto: bool = False,
                            daily_limit: int = 0,
                            day_start_ts: int | None = None,
                            now_ts: int | None = None,
-                           actor_id: int | None = None) -> dict:
+                           actor_id: int | None = None,
+                           _retry: bool = False) -> dict:
     """تایید سفارش خرید و ساخت/تمدید خودکار کاربر در پنل PasarGuard.
 
     auto=True مسیر حالت تایید خودکار است؛ claim اتمیک وضعیت + سهمیه روزانه +
@@ -527,108 +536,54 @@ async def approve_purchase(bot, tx_id: int, *, auto: bool = False,
     tx = await db.get_transaction(tx_id)
     if not tx or tx["type"] != "purchase":
         raise ProvisioningError("سفارش خرید یافت نشد.", code="not_found")
-    plan = await db.get_plan(tx["plan_key"]) if tx.get("plan_key") else None
+    plan = await db.get_order_plan(tx)
     if not plan:
         raise ProvisioningError("پلن این سفارش یافت نشد.", code="plan_not_found")
 
-    # اطمینان از وجود هولد فعال مبلغ (سفارش‌های جدید هنگام ثبت هولد دارند؛
-    # سفارش‌های legacy قبلاً کسر شده‌اند و هولد جدیدی ساخته نمی‌شود)
-    hold_res = await db.acquire_order_hold(tx_id)
-    if not hold_res.get("ok"):
-        if hold_res.get("error") == "insufficient_balance":
-            raise ProvisioningError(
-                "موجودی قابل‌استفاده کیف پول کاربر برای این سفارش کافی نیست.",
-                code="insufficient_balance",
-            )
-        if hold_res.get("error") == "order_cancelled":
-            raise ProvisioningError("این سفارش لغو/بازپرداخت شده است.", code="order_cancelled")
-        raise ProvisioningError("امکان رزرو مبلغ سفارش وجود ندارد.", code="hold_failed")
+    async with user_lock(tx["user_id"]):
+        claim = await db.claim_purchase_for_approval(
+            tx_id, auto=bool(auto), instant=bool(instant), retry=_retry,
+            actor_username=actor_username,
+            actor_id=actor_id, daily_limit=daily_limit,
+            day_start_ts=day_start_ts, now_ts=now_ts,
+        )
+        if not claim.get("ok"):
+            err = claim.get("error")
+            if err == "insufficient_balance":
+                raise ProvisioningError(
+                    "موجودی قابل‌استفاده کیف پول کاربر برای این سفارش کافی نیست.", code=err,
+                )
+            if err == "daily_limit":
+                raise ProvisioningError(
+                    "سهمیه روزانه تایید خودکار این کاربر تکمیل شده است.",
+                    code="daily_limit",
+                )
+            if err == "in_progress":
+                raise ProvisioningError("این سفارش در حال پردازش است.", code="in_progress")
+            if err == "already_done":
+                raise ProvisioningError(
+                    "این سفارش قبلاً تایید و تحویل داده شده است.", code="already_done"
+                )
+            if err == "failed_use_retry":
+                raise ProvisioningError(
+                    "این سفارش قبلاً ناموفق بوده است؛ از دکمه «تلاش مجدد» استفاده کنید.",
+                    code="failed_use_retry",
+                )
+            if err == "order_cancelled":
+                raise ProvisioningError("این سفارش لغو/بازپرداخت شده است.", code="order_cancelled")
+            if err == "not_found":
+                raise ProvisioningError("سفارش خرید یافت نشد.", code="not_found")
+            raise ProvisioningError("وضعیت این سفارش برای تایید مناسب نیست.", code="invalid_status")
 
-    claim = await db.claim_purchase_for_approval(
-        tx_id, auto=bool(auto), instant=bool(instant),
-        actor_username=actor_username,
-        actor_id=actor_id, daily_limit=daily_limit,
-        day_start_ts=day_start_ts, now_ts=now_ts,
-    )
-    if not claim.get("ok"):
-        err = claim.get("error")
-        if err == "daily_limit":
-            raise ProvisioningError(
-                "سهمیه روزانه تایید خودکار این کاربر تکمیل شده است.",
-                code="daily_limit",
-            )
-        if err == "in_progress":
-            raise ProvisioningError("این سفارش در حال پردازش است.", code="in_progress")
-        if err == "already_done":
-            raise ProvisioningError(
-                "این سفارش قبلاً تایید و تحویل داده شده است.", code="already_done"
-            )
-        if err == "failed_use_retry":
-            raise ProvisioningError(
-                "این سفارش قبلاً ناموفق بوده است؛ از دکمه «تلاش مجدد» استفاده کنید.",
-                code="failed_use_retry",
-            )
-        if err == "order_cancelled":
-            raise ProvisioningError("این سفارش لغو/بازپرداخت شده است.", code="order_cancelled")
-        if err == "not_found":
-            raise ProvisioningError("سفارش خرید یافت نشد.", code="not_found")
-        raise ProvisioningError("وضعیت این سفارش برای تایید مناسب نیست.", code="invalid_status")
-
-    default_username = build_panel_username(tx["user_id"], tx_id)
-    await db.get_or_create_service_record(tx_id, tx["user_id"], default_username)
-    await db.update_service_record(tx_id, last_error=None, next_retry_at=None)
-    fresh_tx = await db.get_transaction(tx_id)
-    record = await db.get_service_by_transaction(tx_id)
-    await _notify_customer_pending(bot, fresh_tx, record)
-    return await _provision_claimed(bot, fresh_tx, plan, record)
+        fresh_tx = await db.get_transaction(tx_id)
+        record = await db.get_service_by_transaction(tx_id)
+        await _notify_customer_pending(bot, fresh_tx, record)
+        return await _provision_claimed(bot, fresh_tx, plan, record)
 
 
 async def retry_purchase(bot, tx_id: int) -> dict:
     """تلاش مجدد دستی برای سفارش ناموفق (یک کلیک از پنل وب یا ربات)"""
-    tx = await db.get_transaction(tx_id)
-    if not tx or tx["type"] != "purchase":
-        raise ProvisioningError("سفارش خرید یافت نشد.")
-    plan = await db.get_plan(tx["plan_key"]) if tx.get("plan_key") else None
-    if not plan:
-        raise ProvisioningError("پلن این سفارش یافت نشد.")
-
-    if tx["status"] == "approved":
-        raise ProvisioningError("این سفارش در حال پردازش است.")
-    if tx["status"] in ("provisioned", "delivered"):
-        raise ProvisioningError("این سفارش قبلاً تحویل داده شده است.")
-    if tx["status"] != "failed":
-        raise ProvisioningError("فقط سفارش‌های ناموفق قابل تلاش مجدد هستند.")
-
-    # هولد سفارش ناموفق آزاد شده؛ قبل از تلاش مجدد باید دوباره رزرو شود
-    hold_res = await db.acquire_order_hold(tx_id)
-    if not hold_res.get("ok"):
-        if hold_res.get("error") == "insufficient_balance":
-            raise ProvisioningError(
-                "موجودی قابل‌استفاده کیف پول کاربر برای تلاش مجدد کافی نیست."
-            )
-        if hold_res.get("error") == "order_cancelled":
-            raise ProvisioningError("این سفارش لغو/بازپرداخت شده است.")
-        raise ProvisioningError("امکان رزرو مجدد مبلغ سفارش وجود ندارد.")
-
-    claimed = await db.claim_transaction(tx_id, "purchase", "failed", "approved")
-    if not claimed:
-        if hold_res.get("hold_id") and not hold_res.get("reused") and not hold_res.get("already_paid"):
-            await db.release_order_hold(tx_id, reason="تلاش مجدد همزمان؛ آزادسازی رزرو")
-        raise ProvisioningError("این سفارش در حال پردازش است یا وضعیت آن تغییر کرده است.")
-
-    default_username = build_panel_username(tx["user_id"], tx_id)
-    record = await db.get_service_by_transaction(tx_id)
-    if not record:
-        record = await db.get_or_create_service_record(tx_id, tx["user_id"], default_username)
-    await db.update_service_record(tx_id, next_retry_at=None)
-    try:
-        await db.add_order_history(tx_id, "retry_started", "admin", detail="manual_retry")
-    except Exception:
-        logger.debug("ثبت تاریخچه retry سفارش #%s ناموفق بود", tx_id)
-    fresh_tx = await db.get_transaction(tx_id)
-    record = await db.get_service_by_transaction(tx_id)
-    await _notify_customer_pending(bot, fresh_tx, record)
-    return await _provision_claimed(bot, fresh_tx, plan, record)
+    return await approve_purchase(bot, tx_id, _retry=True)
 
 
 def _retry_delay(attempts: int) -> int:
@@ -656,138 +611,168 @@ def _discount_line_for_admin(tx: dict) -> str:
     )
 
 
+def _panel_terms(account: dict) -> tuple[int, int]:
+    if "data_limit" not in account or "expire" not in account:
+        raise ProvisioningError("اطلاعات کاربر در پنل کامل نیست.")
+    return int(account["data_limit"] or 0), parse_panel_expire(account["expire"])
+
+
+def _check_account(account, name, panel_id=None, *, expired_ok=False):
+    if (not account or account.get("username") != name
+            or (panel_id is not None and account.get("id") != panel_id)):
+        raise ProvisioningError("شناسه کاربر پنل تغییر کرده است؛ نیاز به بررسی دستی دارد.")
+    if account.get("status") != "active" and not (expired_ok and account.get("status") == "expired"):
+        raise ProvisioningError("سرویس پنل فعال نیست؛ نیاز به بررسی دستی دارد.")
+
+
+async def _panel_write(tx_id, operation):
+    try:
+        return await operation
+    except PasarGuardError as exc:
+        # Only an explicit rejection of the write (not a failed read) rules out application.
+        if exc.status in (400, 401, 403, 404, 422):
+            await db.update_service_record(tx_id, status="failed")
+        raise
+
+
+async def _create_account(client, tx, plan, record):
+    uid, tx_id = tx["user_id"], tx["id"]
+    name = build_panel_username(uid, tx_id)
+    note = f"order #{tx_id} tg {uid}"
+    uncertain = record["status"] == "uncertain"
+    if uncertain and record["panel_username"] != name:
+        raise ProvisioningError("نام کاربر پنل با سفارش یکسان نیست.")
+    try:
+        account = await client.get_user(name)
+    except PasarGuardNotFound:
+        # The previous POST either never happened or did not leave an account.
+        limit = plan_volume_bytes(plan)
+        expire = plan_expire_timestamp(plan)
+        groups = await client.resolve_group_ids()
+        await db.update_service_record(
+            tx_id, status="uncertain", panel_username=name, action="create",
+            data_limit_bytes=limit, expire_at=expire, panel_user_id=None,
+        )
+        try:
+            account = await _panel_write(tx_id, client.create_user(
+                name, data_limit=limit, expire=expire, group_ids=groups, note=note,
+            ))
+        except PasarGuardError as exc:
+            if exc.status != 409:
+                raise
+            account = await client.get_user(name)
+        account = account or await client.get_user(name)
+    else:
+        # A coincidental username alone is not proof of ownership.
+        if not uncertain:
+            raise ProvisioningError("نام کاربر پنل از قبل وجود دارد؛ نیاز به بررسی دستی دارد.")
+        limit, expire = record["data_limit_bytes"], record["expire_at"]
+    _check_account(account, name, record.get("panel_user_id") if uncertain else None)
+    if account.get("note") != note or _panel_terms(account) != (limit, expire):
+        raise ProvisioningError("مشخصات کاربر پنل با سفارش یکسان نیست.")
+    return account
+
+
+async def _extend_account(client, tx_id, name, plan, record):
+    uncertain = record["status"] == "uncertain"
+    try:
+        previous = await client.get_user(name)
+    except PasarGuardNotFound:
+        if uncertain:
+            raise
+        return None
+    if not uncertain and previous.get("status") in ("disabled", "limited", "on_hold"):
+        return None
+    source = record if uncertain else await db.get_latest_provisioned_service(
+        record["user_id"], panel_username=name,
+    )
+    if not source:
+        raise ProvisioningError("سرویس پرداخت‌شده برای تمدید یافت نشد.")
+    _check_account(previous, name, source.get("panel_user_id"), expired_ok=True)
+    old = _panel_terms(previous)
+    if uncertain:
+        target = record["data_limit_bytes"], record["expire_at"]
+        if old == target:
+            _check_account(previous, name)
+            return previous
+        if old != (record["prior_limit"], record["prior_expire"]):
+            raise ProvisioningError("تغییر دیگری در پنل ثبت شده است؛ پیش از تلاش مجدد وضعیت را بررسی کنید.")
+    else:
+        days = plan_duration_days(plan)
+        now = int(time.time())
+        if not days and (previous["status"] == "expired" or 0 < old[1] <= now):
+            return None
+        add_bytes = plan_volume_bytes(plan)
+        limit = old[0] + add_bytes if old[0] and add_bytes else 0
+        expire = max(now, old[1]) + days * 86400 if days and old[1] else old[1]
+        target = limit, expire
+        await db.update_service_record(
+            tx_id, status="uncertain", action="extend", panel_username=name,
+            panel_user_id=previous.get("id"), prior_limit=old[0], prior_expire=old[1],
+            data_limit_bytes=limit, expire_at=expire,
+        )
+    changes = {"data_limit": target[0], "expire": target[1]}
+    if previous["status"] == "expired":
+        changes["status"] = "active"
+    account = await _panel_write(tx_id, client.modify_user(name, **changes))
+    account = account or await client.get_user(name)
+    _check_account(account, name, previous.get("id"))
+    if _panel_terms(account) != target:
+        raise ProvisioningError("حجم یا تاریخ انقضای پنل با سفارش یکسان نیست.")
+    return account
+
+
+async def _apply_purchase(client, tx: dict, plan: dict, record: dict) -> tuple[str, str, dict]:
+    tx_id, uid = tx["id"], tx["user_id"]
+    if record["applied"]:
+        # Redelivery never mutates the panel, even if an unrelated write needs review.
+        name = record["panel_username"]
+        account = await client.get_user(name)
+        _check_account(account, name, record.get("panel_user_id"))
+        return name, record["action"], account
+
+    if record["status"] == "uncertain":
+        selected = record["panel_username"] if record["action"] == "extend" else None
+    else:
+        pending = await db.pending_panel_write(uid, tx_id)
+        if pending:
+            raise ProvisioningError(f"ابتدا وضعیت سفارش #{pending['transaction_id']} در پنل بررسی شود.")
+        # NULL: normal purchase. Empty string: manual renewal without a known account.
+        selected = tx.get("renewal_username")
+        if selected is None:
+            latest = await db.get_latest_provisioned_service(uid, exclude_transaction_id=tx_id)
+            selected = (latest or {}).get("panel_username")
+    account = await _extend_account(client, tx_id, selected, plan, record) if selected else None
+    if account is None:
+        account = await _create_account(client, tx, plan, record)
+        action = "create"
+    else:
+        action = "extend"
+    name = account["username"]
+    limit, expire = _panel_terms(account)
+    await db.update_service_record(
+        tx_id, applied=1, status="pending", panel_username=name, action=action,
+        data_limit_bytes=limit, expire_at=expire, panel_user_id=account.get("id"),
+    )
+    return name, action, account
+
+
 async def _provision_claimed(bot, tx: dict, plan: dict, record: dict) -> dict:
     """سفارش در وضعیت approved است؛ کاربر پنل را می‌سازد/تمدید می‌کند و پیام را می‌فرستد."""
     tx_id = int(tx["id"])
     user_id = int(tx["user_id"])
-    default_username = build_panel_username(user_id, tx_id)
 
     # ---------- مرحله ۱: ساخت/ویرایش در پنل ----------
     try:
         client = await get_client()
-        username = str(record.get("panel_username") or default_username)
-        action = str(record.get("action") or "create")
-        account = None
-
-        if int(record.get("applied") or 0) == 1:
-            # create/modify قبلاً با موفقیت انجام شده؛ فقط اطلاعات کاربر را می‌گیریم
-            account = await client.get_user(username)
-        else:
-            # قانون تمدید: آخرین سرویس ساخته‌شده کاربر اگر در پنل active یا expired باشد ویرایش می‌شود
-            existing = await db.get_latest_provisioned_service(user_id, exclude_transaction_id=tx_id)
-            if existing and existing.get("panel_username"):
-                ext_username = existing["panel_username"]
-                ext_user = None
-                try:
-                    ext_user = await client.get_user(ext_username)
-                except PasarGuardNotFound:
-                    ext_user = None
-                ext_status = str((ext_user or {}).get("status") or "active").lower()
-                if ext_user and ext_status in ("active", "expired"):
-                    days = plan_duration_days(plan)
-                    old_expire = parse_panel_expire(ext_user.get("expire"))
-                    # اگر تلاش قبلی پس از اعمال modify اما پیش از ثبت applied قطع شده باشد،
-                    # مقایسه با مقادیر هدف ذخیره‌شده از اعمال دوباره حجم/زمان جلوگیری می‌کند.
-                    stored_limit = record.get("data_limit_bytes")
-                    stored_expire = record.get("expire_at")
-                    already_applied = (
-                        str(record.get("action") or "") == "extend"
-                        and record.get("panel_username") == ext_username
-                        and stored_limit is not None and stored_expire is not None
-                        and int(ext_user.get("data_limit") or 0) == int(stored_limit)
-                        and old_expire == int(stored_expire)
-                    )
-                    username = ext_username
-                    action = "extend"
-                    if already_applied:
-                        account = ext_user
-                        await db.update_service_record(
-                            tx_id,
-                            applied=1,
-                            action="extend",
-                            panel_username=ext_username,
-                            panel_user_id=account.get("id"),
-                        )
-                    else:
-                        add_bytes = plan_volume_bytes(plan)
-                        old_limit = int(ext_user.get("data_limit") or 0)
-                        if old_limit == 0 or add_bytes == 0:
-                            target_limit = 0
-                        else:
-                            target_limit = old_limit + add_bytes
-                        if old_expire == 0:
-                            target_expire = 0
-                        elif days > 0:
-                            target_expire = max(old_expire, int(time.time())) + days * 86400
-                        else:
-                            target_expire = old_expire
-
-                        # مقادیر هدف پیش از فراخوانی پنل ذخیره می‌شوند (برای تشخیص اعمال جزئی/قطعی)
-                        await db.update_service_record(
-                            tx_id,
-                            action="extend",
-                            panel_username=ext_username,
-                            data_limit_bytes=target_limit,
-                            expire_at=target_expire,
-                        )
-                        modified = await client.modify_user(
-                            ext_username, data_limit=target_limit, expire=target_expire
-                        )
-                        account = modified if modified else await client.get_user(ext_username)
-                        await db.update_service_record(
-                            tx_id,
-                            applied=1,
-                            panel_username=ext_username,
-                            action="extend",
-                            data_limit_bytes=int(account.get("data_limit", target_limit) or 0),
-                            expire_at=parse_panel_expire(account.get("expire", target_expire)),
-                            panel_user_id=account.get("id"),
-                        )
-
-            if account is None:
-                # ساخت کاربر جدید با نام قطعی tg<uid>_<order_id>
-                username = default_username
-                action = "create"
-                target_limit = plan_volume_bytes(plan)
-                target_expire = plan_expire_timestamp(plan)
-                await db.update_service_record(tx_id, panel_username=username, action="create")
-                existing_panel_user = None
-                try:
-                    existing_panel_user = await client.get_user(username)
-                except PasarGuardNotFound:
-                    existing_panel_user = None
-                if existing_panel_user:
-                    # کاربر از تلاش قبلی (مثلاً کرش بعد از ساخت) وجود دارد؛ دوباره ساخته نمی‌شود
-                    account = existing_panel_user
-                else:
-                    try:
-                        account = await client.create_user(
-                            username,
-                            data_limit=target_limit,
-                            expire=target_expire,
-                            note=f"order #{tx_id} tg {user_id}",
-                        )
-                    except PasarGuardError as exc:
-                        if exc.status == 409:
-                            account = await client.get_user(username)
-                        else:
-                            raise
-                if not account:
-                    account = await client.get_user(username)
-                await db.update_service_record(
-                    tx_id,
-                    applied=1,
-                    panel_username=username,
-                    action="create",
-                    data_limit_bytes=int(account.get("data_limit", target_limit) or 0),
-                    expire_at=parse_panel_expire(account.get("expire", target_expire)),
-                    panel_user_id=account.get("id"),
-                )
+        username, action, account = await _apply_purchase(client, tx, plan, record)
 
         # ---------- مرحله ۲: لینک اشتراک و کانفیگ‌ها ----------
         sub_url = client._absolute_url(str(account.get("subscription_url") or ""))
         if not sub_url:
+            panel_id = account.get("id")
             account = await client.get_user(username)
+            _check_account(account, username, panel_id)
             sub_url = client._absolute_url(str(account.get("subscription_url") or ""))
         if not sub_url:
             raise PasarGuardError("پنل لینک اشتراک را برای این کاربر برنگرداند.")
@@ -812,11 +797,11 @@ async def _provision_claimed(bot, tx: dict, plan: dict, record: dict) -> dict:
         )
     except (PasarGuardError, ProvisioningError) as exc:
         message = exc.message if isinstance(exc, PasarGuardError) else str(exc)
-        return await _fail_provisioning(bot, tx, plan, message, panel_ok=False)
+        return await _fail_provisioning(bot, tx, plan, message)
     except Exception as exc:  # pragma: no cover - خطای غیرمنتظره
         logger.exception("Provisioning panel stage failed for tx #%s", tx_id)
         return await _fail_provisioning(
-            bot, tx, plan, f"خطای داخلی در ساخت کانفیگ ({type(exc).__name__})", panel_ok=False
+            bot, tx, plan, f"خطای داخلی در ساخت کانفیگ ({type(exc).__name__})"
         )
 
     # ---------- مرحله ۳: ارسال به مشتری ----------
@@ -824,11 +809,11 @@ async def _provision_claimed(bot, tx: dict, plan: dict, record: dict) -> dict:
     try:
         await deliver_service_message(bot, tx, plan, record)
     except ProvisioningError as exc:
-        return await _fail_provisioning(bot, tx, plan, str(exc), panel_ok=True)
+        return await _fail_provisioning(bot, tx, plan, str(exc))
     except Exception as exc:  # pragma: no cover
         logger.exception("Provisioning delivery failed for tx #%s", tx_id)
         return await _fail_provisioning(
-            bot, tx, plan, f"خطای داخلی در ارسال پیام ({type(exc).__name__})", panel_ok=True
+            bot, tx, plan, f"خطای داخلی در ارسال پیام ({type(exc).__name__})"
         )
 
     finalized = await db.finalize_order_payment(
@@ -838,12 +823,14 @@ async def _provision_claimed(bot, tx: dict, plan: dict, record: dict) -> dict:
         err = finalized.get("error") or "payment_finalize_failed"
         logger.error("نهایی‌سازی پرداخت سفارش #%s پس از تحویل ناموفق بود: %s", tx_id, err)
         return await _fail_provisioning(
-            bot, tx, plan, f"خطا در نهایی‌سازی پرداخت سفارش ({err})", panel_ok=True
+            bot, tx, plan, f"خطا در نهایی‌سازی پرداخت سفارش ({err})"
         )
     # تمدید/افزایش حجم/سرویس جدید: پرچم‌های اعلان این سرویس ریست می‌شوند تا
     # در دوره بعدی دوباره و به‌درستی هشدار داده شود.
     try:
-        await db.reset_service_notifications(str(record.get("panel_username") or username))
+        latest = await db.get_latest_provisioned_service(user_id, panel_username=username)
+        if latest and latest["transaction_id"] == tx_id:
+            await db.reset_service_notifications(username)
     except Exception:
         logger.exception("ریست پرچم‌های اعلان سرویس %s ناموفق بود", record.get("panel_username") or username)
     approval_mode = str(tx.get("approval_mode") or "").lower()
@@ -910,26 +897,15 @@ async def _provision_claimed(bot, tx: dict, plan: dict, record: dict) -> dict:
     }
 
 
-async def _fail_provisioning(bot, tx: dict, plan: dict, error: str, *, panel_ok: bool) -> dict:
+async def _fail_provisioning(bot, tx: dict, plan: dict, error: str) -> dict:
     """ثبت خطا، برگرداندن سفارش به failed، اطلاع به ادمین و پیام «در حال آماده‌سازی» به کاربر"""
     tx_id = int(tx["id"])
     record = await db.get_service_by_transaction(tx_id) or {}
     attempts = int(record.get("attempts") or 0) + 1
     next_retry_at = int(time.time()) + _retry_delay(attempts)
     error = (error or "خطای نامشخص")[:500]
-    await db.update_service_record(
-        tx_id,
-        status="provisioned" if panel_ok else "failed",
-        attempts=attempts,
-        last_error=error,
-        next_retry_at=next_retry_at,
-    )
-    moved = await db.claim_transaction(tx_id, "purchase", "approved", "failed")
-    if moved:
-        # شکست در ساخت/تحویل: هولد آزاد می‌شود تا موجودی کیف پول دست‌نخورده بماند
-        await db.release_order_hold(
-            tx_id, reason=f"ساخت/تحویل ناموفق سفارش #{tx_id}: {error[:100]}"
-        )
+    if not await db.fail_provisioning(tx_id, error, attempts, next_retry_at):
+        return {"ok": False, "status": "changed", "message": "وضعیت سفارش تغییر کرده است."}
     try:
         await db.add_order_history(
             tx_id, "provisioning_failed", "system", detail=error,
@@ -943,8 +919,16 @@ async def _fail_provisioning(bot, tx: dict, plan: dict, error: str, *, panel_ok:
     if is_instant:
         user = await db.get_user(int(tx["user_id"])) or {}
         tg_username = f"@{user.get('username')}" if user.get("username") else "ندارد"
+        current = await db.get_transaction(tx_id)
+        status = {
+            "held": "بدون کسر؛ مبلغ تا تعیین وضعیت سفارش در رزرو است",
+            "released": "بدون کسر؛ رزرو آزاد شد",
+            "charged": "پرداخت شده",
+            "legacy_charged": "پرداخت شده",
+        }.get(current["payment_state"], "وضعیت پرداخت نیازمند بررسی است")
         fail_text = await menu_service.text(
             "admin_instant_delivery_failed_text",
+            payment_status=status,
             tx_id=str(tx_id),
             user_id=str(tx["user_id"]),
             username=html.escape(tg_username),
@@ -999,47 +983,24 @@ async def _fail_provisioning(bot, tx: dict, plan: dict, error: str, *, panel_ok:
 async def auto_retry_failed(bot, now: int | None = None, limit: int = 5) -> dict:
     """یک دور تلاش مجدد خودکار برای سفارش‌های ناموفقِ سررسیدشده"""
     now_ts = int(now if now is not None else time.time())
-    recovered = await db.requeue_stale_approved_purchases(STALE_APPROVED_SECONDS, now_ts)
+    recovered = await db.requeue_stale_approved_purchases(
+        STALE_APPROVED_SECONDS, now_ts, busy=lambda uid: user_lock(uid).locked(),
+    )
     max_attempts = int(getattr(config, "PANEL_MAX_AUTO_ATTEMPTS", 8) or 8)
     due = await db.get_failed_purchases_due(now_ts, max_attempts, limit)
     results = []
     for tx in due:
-        plan = await db.get_plan(tx["plan_key"]) if tx.get("plan_key") else None
-        if not plan:
-            continue
-        # ابتدا هولد مبلغ را بازگردان؛ اگر موجودی قابل‌استفاده کافی نباشد، بدون تماس با پنل رد شو
-        hold_res = await db.acquire_order_hold(int(tx["id"]))
-        if not hold_res.get("ok"):
-            err = hold_res.get("error")
-            if err == "insufficient_balance":
-                record = await db.get_service_by_transaction(int(tx["id"]))
-                attempts = int((record or {}).get("attempts") or 0)
-                delay = max(_retry_delay(attempts + 1), 300)
-                await db.update_service_record(
-                    int(tx["id"]),
-                    last_error="موجودی قابل‌استفاده کیف پول کاربر برای تلاش مجدد کافی نیست.",
-                    next_retry_at=now_ts + delay,
-                )
-                logger.warning(
-                    "تلاش مجدد خودکار سفارش #%s به دلیل کمبود موجودی انجام نشد", tx["id"]
-                )
-            continue
-        if not await db.claim_transaction(int(tx["id"]), "purchase", "failed", "approved"):
-            if hold_res.get("hold_id") and not hold_res.get("reused") and not hold_res.get("already_paid"):
-                await db.release_order_hold(int(tx["id"]), reason="رزرو همزمان؛ آزادسازی")
-            continue
-        await db.update_service_record(int(tx["id"]), next_retry_at=None)
-        fresh_tx = await db.get_transaction(int(tx["id"]))
-        record = await db.get_service_by_transaction(int(tx["id"]))
-        if not record:
-            record = await db.get_or_create_service_record(
-                int(tx["id"]), int(tx["user_id"]), build_panel_username(int(tx["user_id"]), int(tx["id"]))
-            )
         try:
-            res = await _provision_claimed(bot, fresh_tx, plan, record)
-        except Exception as exc:  # pragma: no cover
+            res = await approve_purchase(bot, tx["id"], auto=True, _retry=True)
+        except ProvisioningError as exc:
+            if exc.code == "insufficient_balance":
+                delay = max(_retry_delay(int(tx["service_attempts"]) + 1), 300)
+                await db.update_service_record(tx["id"], last_error=str(exc), next_retry_at=now_ts + delay)
+            continue
+        except Exception:
+            # A committed charge must not be undone by a subsequent notification error.
             logger.exception("auto retry crashed for tx #%s", tx["id"])
-            res = await _fail_provisioning(bot, fresh_tx, plan, f"خطای داخلی: {type(exc).__name__}", panel_ok=False)
+            continue
         results.append(res)
     return {
         "recovered": recovered,
@@ -1072,7 +1033,7 @@ async def build_trial_service_block(user_id: int) -> str | None:
         record = await db.get_trial(user_id)
     except Exception:
         return None
-    if not record or not record.get("subscription_url"):
+    if not record or not record.get("subscription_url") or not record.get("delivered"):
         return None
     if str(record.get("status") or "") != "active":
         return None
@@ -1131,21 +1092,20 @@ async def build_my_services_text(user_id: int) -> str:
         if username and username not in latest_by_username:
             latest_by_username[username] = rec
 
+    # Manual deliveries remain visible even after an automated purchase.
+    legacy = []
+    for purchase in await db.get_user_purchases(user_id):
+        if purchase["status"] != "delivered" or purchase.get("payment_state") not in ("charged", "legacy_charged"):
+            continue
+        plan = await db.get_order_plan(purchase)
+        title = html.escape(str((plan or {}).get("title") or purchase["plan_key"] or ""))
+        legacy.append(f"• {title} - {config.format_toman(purchase['amount'])} - تاریخ: {purchase['created_at'][:10]}")
     if not latest_by_username:
-        # سازگاری با خریدهای قدیمی که به‌صورت دستی تحویل داده شده‌اند
-        legacy = await db.get_user_purchases(user_id)
-        if not legacy:
-            if trial_block:
-                return await menu_service.text("my_services_header") + trial_block
-            return await menu_service.text("my_services_empty_text")
-        lines = [await menu_service.text("my_services_header")]
-        for p in legacy:
-            plan = await db.get_plan(p["plan_key"]) if p.get("plan_key") else None
-            title = plan.get("title", p["plan_key"]) if plan else (p["plan_key"] or "")
-            lines.append(f"• {title} - {config.format_toman(p['amount'])} - تاریخ: {p['created_at'][:10]}")
         if trial_block:
-            lines.append(trial_block)
-        return "\n".join(lines)
+            legacy.append(trial_block)
+        if not legacy:
+            return await menu_service.text("my_services_empty_text")
+        return await menu_service.text("my_services_header") + "\n".join(legacy)
 
     client = None
     client_error = None
@@ -1218,6 +1178,7 @@ async def build_my_services_text(user_id: int) -> str:
         ))
 
     header = await menu_service.text("my_services_header")
+    blocks.extend(legacy)
     if trial_block:
         blocks.append(trial_block)
     return header + "\n\n".join(blocks)

@@ -668,6 +668,13 @@ class EndedNotificationTests(ServiceNotificationTestBase):
         await self.feed_callback(cb, uid, first_name="User9881")
         edits = self.calls_since(mark3, "EditMessageText")
         self.assertTrue(edits, self.calls_since(mark3))
+        # The renewal button opens a quote. Only the owner confirming that quote pays.
+        self.assertEqual(len(await db.get_user_transactions(uid)), 1)
+        self.assertIn('tg9881_1', edits[-1]['payload']['text'])
+        confirm = self.extract_button_texts(edits[-1]['payload'])[0][1]
+        self.assertTrue(confirm.startswith('confirm_buy:'))
+        await self.feed_callback(confirm, uid, first_name='User9881')
+        edits = self.calls_since(mark3, 'EditMessageText')
         purchases = await db.get_user_purchases(uid)
         # سفارش جدید با پلن همان سرویس ساخته شده است
         txs = await db.get_user_transactions(uid)

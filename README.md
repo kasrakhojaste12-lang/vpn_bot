@@ -94,17 +94,17 @@ to generate the QR code image sent to customers with their subscription link.
 ### Dark theme for the web admin panel
 - The panel supports **three theme modes**: **light**, **dark**, and **auto** (default;
   follows the operating system's `prefers-color-scheme`).
-- A **theme toggle** (☀️ / 🌙 / 🌓) is available in the panel header and on the login
+- A **theme toggle** (sun, moon or monitor) is available in the panel header and on the login
   page. Clicking cycles `auto → light → dark → auto`; the choice is saved in
   `localStorage` (`vpn_admin_theme`) and persists across pages, reloads, logout and
   future sessions.
 - `admin_panel/static/theme.js` is loaded in `<head>` **before** the stylesheet and runs
   before the first paint, so the correct theme is applied without a white flash (and the
   CSP remains `script-src 'self'`).
-- All colors come from CSS custom properties (`admin_panel/static/admin.css`) with a full
-  dark token set; inputs, selects, tables, buttons, badges, modals, alerts, toasts, login
-  page, menu live-preview and native `color-scheme` (dropdowns/date pickers) are themed.
-  Vazirmatn font, RTL layout and responsive behavior are unchanged.
+- Theme colors and spacing live in `admin_panel/static/tokens.css`; `base.css` and
+  `admin.css` style all 11 views. On phones the right sidebar becomes a drawer.
+  Select a review queue row to see matching orders, or use Ctrl/⌘ + K to search users.
+  The dashboard uses the existing overview and transactions APIs. It does not store sample data.
 
 ### Mandatory channel membership («عضویت اجباری در کانال»)
 - When enabled from the admin panel, non-admin users must join **all** configured
@@ -194,7 +194,8 @@ to generate the QR code image sent to customers with their subscription link.
 - When ON and eligible, a new purchase goes through the exact same provisioning/hold/delivery
   pipeline as pressing **«⚡ تایید و ساخت کانفیگ (پنل)»** — no admin click is needed. The
   hold is captured only after successful delivery; on panel/API failure the order becomes
-  `failed`, the hold is released (wallet untouched), the customer gets the editable
+  `failed`. A confirmed pre-write failure releases the hold; an applied or unknown panel
+  change keeps the hold until resolved. The customer gets the editable
   «config is being prepared» message, and admins get an informational failure notification
   with retry + refund buttons. The background retry loop/manual retry then work as before.
 - **Admin notification**: for every auto-approved order admins receive an informational
@@ -233,8 +234,8 @@ to generate the QR code image sent to customers with their subscription link.
   wallet orders, auto-approve skips orders that already have an approval mode, and
   receipt-paid orders never take the instant path).
 - **Money safety**: the wallet amount is held atomically at order creation and captured
-  only after successful delivery (`finalize_order_payment`); on panel failure the hold is
-  released, balance stays unchanged, the order becomes `failed`, the customer receives the
+  only after successful delivery (`finalize_order_payment`). A confirmed pre-write failure
+  releases the hold; an applied or unknown panel change keeps it. The customer receives the
   editable pending text, and admins get the failure notification with the retry button.
   Retries/auto-retry charge exactly once.
 - **Race safety**: confirmation screens and renew buttons carry a per-screen idempotency
@@ -255,9 +256,8 @@ to generate the QR code image sent to customers with their subscription link.
   orders) are unchanged: top-up approval keeps the existing admin receipt flow, and
   receipt-paid purchase orders remain in the old approval path (manual admin approval or
   auto-approve when its scope includes receipts).
-- Existing refund rules still apply: provisioned/delivered orders are refused; a failed
-  instant order can be cancelled from the web orders table without crediting extra money
-  (its hold was already released).
+- Refunds of delivered orders are refused. If the hold was already released, cancelling
+  does not add money to the wallet. See the reconciliation rules below for panel changes.
 
 ### «عدم ارسال و بازگشت وجه به کیف پول» (refund) button
 - Every new-purchase admin notification now has a third inline button
@@ -294,10 +294,10 @@ to generate the QR code image sent to customers with their subscription link.
     edited too); races/double-taps show a clear error and remove the confirmation buttons.
 - **Panel user cleanup choice**: if the order had already created its own PasarGuard user
   (`provisioned_services.action='create'` and `panel_username == tg<uid>_<txid>`), the
-  refund **disables** that panel user via `set_disabled(username, True)` (best effort,
-  logged as `panel_cleanup` in order history). It does **not delete** the user, and it
-  **never touches** an existing shared panel user when the order only extended an earlier
-  service (`action='extend'`).
+  refund must verify that the account is disabled or absent before returning funds.
+  If cleanup cannot be verified, the order stays `refund_pending`; retry the refund
+  when the panel is reachable. The bot refuses to disable shared accounts or refund an
+  applied extension as if it were an unused order.
 - **Exactly once / concurrency**: the status/refund checks and ledger/balance updates are
   one SQLite `BEGIN IMMEDIATE` transaction; two admins/two taps cannot double-refund;
   delivered/provisioned or in-progress (`approved`) orders are refused with a clear error.
@@ -498,8 +498,9 @@ to generate the QR code image sent to customers with their subscription link.
   double spending is impossible and the balance can never go negative.
 - The real debit (`wallet_balance -= amount`, hold → `captured`, order `payment_state='charged'`)
   happens atomically only after the config was created/extended in PasarGuard **and**
-  delivered (auto or manual delivery). Any provisioning/delivery error releases the hold
-  (`payment_state='released'`) with **no change to `wallet_balance`**.
+  delivered (auto or manual delivery). Failure before a panel write releases the hold.
+  If the panel change was applied or the outcome is uncertain, funds stay reserved until
+  the order is reconciled. A rejected manual send remains pending with its hold.
 - Retries (manual or auto-retry) re-acquire a hold only if available balance allows it
   (otherwise they fail cleanly without calling the panel and record the reason); finalizing
   an order is idempotent, so a successful retry is charged exactly once and an already
@@ -521,6 +522,27 @@ to generate the QR code image sent to customers with their subscription link.
   credited to the wallet. Delivered/provisioned and in-progress orders are protected.
   The legacy CLI `python scripts/refund_orders.py` (dry-run by default; `--refund ID...
   --confirm` to apply) remains available; nothing is auto-refunded.
+
+### Recovery after an interruption
+
+- **Manual delivery:** `delivering` means an admin send is underway. If the process
+  stops or Telegram times out, `delivery_uncertain` prevents an automatic resend or
+  refund. Verify whether the customer actually got the configuration first. From the
+  configured bot directory, use **one** of these mutually exclusive commands:
+  - Confirmed delivered: `python scripts/refund_orders.py --manual-delivered ID --confirm`
+    settles the payment without sending again.
+  - Confirmed not delivered: `python scripts/refund_orders.py --manual-not-delivered ID --confirm`
+    returns the order to the delivery queue with the funds still held.
+  - If you cannot verify delivery, do not guess. Keep the order under review.
+- **Automatic provisioning:** retry a failed delivery to fetch the link again without
+  adding traffic. An `uncertain` write is checked against the saved target and previous
+  values. If neither matches, compare the account identity, quota, expiration and order
+  history against PasarGuard before reconciling. Do not remove holds or change order
+  status directly in SQLite. An already-applied extension cannot be cancelled by
+  disabling a shared account.
+- **Admin prompts:** after switching between pending admin requests, reply to the latest
+  prompt explicitly or use `/cancel`. Payment buttons from cancelled or restarted
+  Telegram sessions expire. Renewals require confirming the price before purchase.
 
 ### Slash commands (registered from code)
 The Telegram "/" command menu is registered on every startup with
@@ -546,12 +568,10 @@ automatically create the user record for first-time users. `/buy`, `/wallet`,
 admin-panel changes to menus/texts/plans apply identically to both.
 
 ### Fonts
-- The panel uses **Vazirmatn** everywhere (UI, inputs, buttons, tables, preview) and
-  loads it **locally / self-hosted** — no Google Fonts, no CDN. Four `@font-face`
-  declarations in `admin_panel/static/admin.css` point to woff2 files in
-  `admin_panel/static/fonts/` (Regular 400, Medium 500, SemiBold 600, Bold 700) with
-  `font-display: swap` and fallback stack `Vazirmatn, Tahoma, "Segoe UI", "Noto Sans Arabic", sans-serif`.
-  The fonts are licensed under the SIL Open Font License (`fonts/OFL.txt`).
+- The Persian admin UI uses **Estedad** (variable WOFF2, 100–900), with Vazirmatn
+  as a fallback. Both are served locally with `font-display: swap`. See
+  `admin_panel/static/fonts/Estedad-OFL.txt`, `fonts/OFL.txt` and `admin_panel/static/THIRD-PARTY.txt`
+  for font, icon and component sources. The panel still needs no npm build or CDN.
 
 ### Bot texts
 Welcome message, `/help`, purchase/renew/wallet/charge/referral messages, error and
@@ -587,7 +607,11 @@ descriptions are applied on next bot startup via `set_my_commands`).
 
 ## 1. Install & configure
 
-Requirements: Python 3.11+ (3.12 recommended), pip. Works on Linux/macOS/Windows.
+Requirements: Python 3.11+ (3.12 recommended), SQLite with JSON functions (built in since SQLite 3.38), pip. Works on Linux/macOS/Windows.
+
+Upgrading from an ignored `config.py`? Back it up outside the checkout and move
+local values into `.env` **before** pulling. The generic `config.py` loader is now
+part of the source tree. No copy of a Python template is needed for a fresh install.
 
 ```bash
 cd vpn_bot
@@ -902,7 +926,7 @@ purchase from wallet → order created + amount held (wallet_balance unchanged) 
   approved  (atomic claim/lock: UPDATE transactions SET status='approved'
              WHERE id=? AND status='awaiting_delivery')
       │ panel ok + delivered → finalize: hold captured, wallet charged, status=provisioned
-      │ error at any step → hold released, wallet unchanged
+      │ failure → hold released only if no panel change was applied or is in doubt
       ▼                                      ▼
   provisioned                           failed ── auto retry loop / manual «🔁 تلاش مجدد»
                                                 │ re-acquires hold (or fails if balance insufficient)
@@ -926,10 +950,9 @@ purchase from wallet → order created + amount held (wallet_balance unchanged) 
   `transaction_id`) stores user id, order id, panel username, action (`create`/`extend`),
   `applied` flag, volume/expiry, subscription URL, raw links, attempts and last error.
 - **Idempotency**: the atomic status claim means two simultaneous approvals only let one
-  through (the other gets 409 / «در حال پردازش»); before creating, the bot checks whether
-  the deterministic panel username already exists (from a crashed earlier attempt) and
-  treats HTTP 409 from `POST /api/user` as “already exists”; `applied=1` makes a retry
-  after a successful panel write skip the create/modify and only redo delivery.
+  through. A matching username alone does not establish ownership. Recovery checks the
+  panel account identity, saved limits and order note for a creation attempt. `applied=1`
+  makes a retry skip the mutation and only redo delivery.
 - **Failure handling**: the order moves to `failed`, the customer gets
   `provisioning_pending_text` («config is being prepared») once, the admins get a
   failure message with a «🔁 تلاش مجدد ساخت کانفیگ» button, retry time is recorded
@@ -939,15 +962,17 @@ purchase from wallet → order created + amount held (wallet_balance unchanged) 
   cap. The original manual delivery («📤 ارسال کانفیگ دستی») remains available.
 
 ### 4.3 Extension rule (existing active/expired service + new purchase)
-When provisioning a new order, the bot looks at the customer's latest provisioned service
-(`provisioned_services`, `status='provisioned'`, `applied=1`, newest first). It fetches
-that panel user and checks its live status:
+A new purchase uses the customer's latest settled service, ordered by when the panel
+change was applied, not when the order was placed. Explicit renewals instead target the
+selected account. A manually delivered order with no panel account gets a new account.
+Panel changes for one customer run serially. The bot checks the live panel status:
 - If the panel user exists and its status is **`active` or `expired`**, the new purchase is
   applied to the **same panel user** (action `extend`) instead of creating a new one:
   - `data_limit = old data_limit + new plan volume` — if either value is `0`
     (unlimited), the result is `0` (unlimited).
   - `expire`: if the old expiry is `0` (never expires) it stays `0`; if the plan has no
-    duration it stays unchanged; otherwise
+    duration, a future expiry stays unchanged but an already expired service gets a new
+    account with no expiry; otherwise
     `expire = max(old_expire, now) + duration_days × 86400` — for an **active** service
     the new days are added on top of the remaining time; for an **expired** service the
     result is `now + duration` (starts from now).
@@ -982,9 +1007,9 @@ Endpoints/fields were checked in the official PasarGuard panel source and docs
 
 Authentication uses `X-Api-Key: pg_key_...` (recommended by PasarGuard) or
 `Authorization: Bearer <token>` in password mode. The client (`pasarguard.py`) applies
-timeouts, retries network errors/429/5xx with exponential backoff, refreshes expired
-tokens, maps errors (401/403/404/409/5xx) to clear messages, and never logs passwords,
-API keys or tokens.
+timeouts, retries reads on network errors/429/5xx with exponential backoff and refreshes
+expired tokens. Panel writes are not blindly repeated after transport failures. Order
+recovery checks the previous and intended panel values first.
 
 ### 4.5 Verification (mock panel vs. real panel)
 - **Real panel was not contacted**: no `PANEL_URL` was provided with the API key, so the
@@ -1213,7 +1238,7 @@ Covers:
   card (validation, bot-in-channel test, save).
 
 Optional real-browser UI test (headless Chrome/Edge via DevTools protocol, takes
-screenshots; skipped if no browser is found). It verifies the self-hosted Vazirmatn font
+screenshots; skipped if no browser is found). It verifies the self-hosted Estedad font
 is loaded, the interactive preview navigation (including plan summary and Back),
 adding a sub-button and sub-sub-button under «خرید سرویس», renaming/recoloring an
 existing sub-button, reordering, deleting with confirmation, mobile layout, the
@@ -1232,7 +1257,6 @@ python tests/browser_e2e.py
 vpn_bot/
 ├── main.py                     # bot + web server entry point
 ├── config.py                   # env-driven config (.env loader)
-├── config.example.py           # sample config
 ├── .env.example                # all environment variables, documented
 ├── defaults.py                 # migrated default menu items & bot texts
 ├── database.py                 # SQLite layer (users, tx, plans, menu_items, bot_texts, admin_*)
@@ -1256,7 +1280,7 @@ vpn_bot/
 │   ├── routes.py               # /admin API + auth/CSRF/security middleware
 │   ├── manage.py               # CLI: hash | set-admin | list-admins
 │   └── static/                 # index.html, theme.js, admin.css, admin.js (Persian RTL SPA)
-│       └── fonts/              # self-hosted Vazirmatn woff2 (400/500/600/700) + OFL.txt
+│       └── fonts/              # variable Estedad, Vazirmatn fallback and OFL licenses
 ├── handlers/
 │   ├── dynamic_handlers.py     # NEW: dynamic menu callbacks & back navigation
 │   ├── membership_handlers.py  # «✅ عضو شدم» callback handler
@@ -1475,13 +1499,17 @@ vpn_bot/
 - Real Telegram servers were not contacted during verification; instead the exact Bot API
   method payloads produced by aiogram were asserted in tests, and the UI was exercised in
   a real headless browser. Run the bot with your token to see it live in Telegram.
-- Deleting or renaming a plan key is not allowed (the key is the identity used in
-  transactions); deleting a plan keeps historical transactions (they show the raw key).
+- Plan keys cannot be renamed. Orders store a copy of the plan at checkout so later edits
+  and deletion do not change purchased terms. Remove a plan from discount restrictions before
+  deleting it. An intentionally empty catalog remains empty after restart.
+- Existing open orders are migrated using the last known terms, not an earlier version of
+  the plan. If the plan was already missing, verify the order manually. Reusing the key
+  will not supply the missing historical terms.
 - The old direct broadcast loop was replaced by the admin-only queued broadcast flow
   described above; manual wallet adjustment and ban/unban in the Telegram `/admin` panel
   remain available as before.
-- `config.py` is listed in `.gitignore` (as before) — on a new server, copy `.env.example`
-  to `.env`; `config.py` itself is generic and can also be tracked.
+- Keep credentials in `.env`, not in the tracked `config.py`. On ordinary restarts
+  the bot keeps queued Telegram updates rather than discarding them.
 
 ### Broadcast-specific limitations
 - The broadcast queue is in-process (single worker, single bot instance). A broadcast that
@@ -1496,9 +1524,9 @@ vpn_bot/
   plain text; use the web panel's format selector for explicit HTML / MarkdownV2 / plain.
   MarkdownV2 follows Telegram's escaping rules (unescaped special characters will produce
   failed deliveries, reported in the results).
-- Audience segments are calculated from the bot database (`provisioned_services` for
-  service state); legacy manually-delivered configs are not counted as a PasarGuard
-  service, and “no service” means no `status='provisioned'` service record. A service is
+- Audience segments use the latest settled change per panel account, not every
+  historical expiry. Legacy manually-delivered configs are not counted as a PasarGuard
+  service, and “no service” means no settled panel service. A service is
   “active” when `expire_at` is 0 or in the future (near-expiry services still count as
   active); “expiring” covers `expire_at > 0` already expired or within
   `BROADCAST_EXPIRY_SOON_DAYS`.
@@ -1512,9 +1540,11 @@ vpn_bot/
 - Discount codes apply to the bot purchase flow and Mini App buy endpoint; the separate
   «تمدید سرویس» renewal flow does not currently offer a discount-code step (renewals use
   the full plan price).
-- The Mini App asks for the code at purchase time and applies it atomically, but does not
-  show the original/discount/final breakdown before payment like the bot confirm screen;
-  the final charged amount is returned in the success message and stored on the order.
+- The Mini App calls `POST /api/quote` before buying or renewing. The quote does not
+  reserve a discount. Submit `expected_plan`, `expected_amount` and `idempotency_key`
+  with `/api/buy` or `/api/renew`. An outdated quote requires a new confirmation.
+  `POST /api/order-status` checks an unresolved key. `/api/abandon-order` prevents a late
+  submission for an uncommitted key, but never cancels or refunds a committed order.
 - Editing a code's percent affects future purchases only; already-paid orders keep their
   stored `discount_code`/`discount_amount`/`original_amount`. Deleting a code deletes its
   redemption history (per-code user list), but order records keep the discount fields.
@@ -1524,9 +1554,9 @@ vpn_bot/
 ### Plan expiry limitations
 - Existing plans from older databases keep `duration_days = NULL` (no expiry) until edited
   in «پلن‌ها»; seeded plans default to 30 days. Existing orders/transactions are untouched.
-- Extension reuses the same panel user only when the latest provisioned service's live
-  PasarGuard status is `active` or `expired`; `disabled`, `on_hold` and `limited` statuses
-  create a new panel user with the plan's volume/duration.
+- Extensions use a settled `active` or `expired` service. A no-expiry purchase on an
+  expired service, or a `disabled`, `on_hold` or `limited` target, gets a new panel user.
+  A changed account identity requires review.
 - PasarGuard's `expire` field was verified against the official PasarGuard source/docs and
   exercised against the mock panel as unix seconds (int); the live panel still needs a real
   connection test with your `PANEL_URL`.
@@ -1553,10 +1583,9 @@ vpn_bot/
   keep the default `wallet` scope unless you accept that risk. The current codebase's
   regular purchase flow is wallet-paid; receipt classification uses
   `transactions.payment_method` or a non-empty `receipt_photo_id`.
-- **Refund panel cleanup is disable, not delete**: a per-order PasarGuard user created for
-  the refunded order is disabled (`set_disabled`) best-effort; if the panel is unreachable
-  the refund still succeeds and the cleanup result is logged in order history. Extended
-  shared users are intentionally never disabled/deleted.
+- **Refund panel cleanup is disable, not delete**: an isolated per-order PasarGuard user
+  must be disabled or confirmed absent first. A failed cleanup stays `refund_pending`.
+  Never disable a shared subscription to cancel one extension.
 - **Refund only available before delivery/provisioning**: orders in `delivered`,
   `provisioned` or `approved` (in-progress) state cannot be refunded from this button; an
   order whose hold was already released (failed provisioning) is cancelled with a

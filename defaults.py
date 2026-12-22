@@ -70,6 +70,34 @@ def default_support_text() -> str:
     )
 
 
+async def migrate_refund_texts(conn):
+    """Replace only the original messages claiming unconditional credit and delivery."""
+    previous = {
+        "admin_refund_done_text": (
+            "↩️ بازگشت وجه سفارش #{tx_id} توسط {admin} انجام شد.\n\n"
+            "👤 کاربر: <code>{user_id}</code>\n"
+            "💵 مبلغ قابل بازگشت: {amount}\n"
+            "💰 موجودی جدید کیف پول کاربر: {new_balance}\n"
+            "📝 دلیل: {reason}\n"
+            "✅ وضعیت: سفارش لغو شد و پیام به کاربر ارسال شد."
+        ),
+        "purchase_refunded_text": (
+            "↩️ سفارش شما قابل انجام نبود و مبلغ {amount} به کیف پول شما بازگردانده شد.\n\n"
+            "💰 موجودی جدید کیف پول: {new_balance}\n"
+            "🔢 شناسه سفارش: {tx_id}\n"
+            "{reason_text}"
+            "در صورت تمایل می‌توانید دوباره خرید خود را ثبت کنید."
+        ),
+    }
+    defaults = get_default_texts()
+    failure_key = "admin_instant_delivery_failed_text"
+    previous[failure_key] = defaults[failure_key][0].replace("{payment_status}", "بدون کسر؛ رزرو آزاد شد")
+    await conn.executemany(
+        "UPDATE bot_texts SET value = ?, description = ? WHERE key = ? AND value = ?",
+        [(*defaults[key], key, old) for key, old in previous.items()],
+    )
+
+
 def get_default_texts() -> dict[str, tuple[str, str]]:
     """dict: key -> (مقدار پیش‌فرض، توضیح فارسی برای پنل مدیریت)
 
@@ -499,12 +527,12 @@ def get_default_texts() -> dict[str, tuple[str, str]]:
             "💵 مبلغ: {amount}\n"
             "{discount_line}"
             "🔢 شناسه سفارش: {tx_id}\n"
-            "💰 موجودی کیف پول: {wallet_balance} (بدون کسر؛ رزرو آزاد شد)\n"
+            "💰 موجودی کیف پول: {wallet_balance} ({payment_status})\n"
             "🧑‍💻 نام کاربری پنل: <code>{panel_username}</code>\n"
             "⚠️ خطا: {error}\n"
             "❌ نتیجه: ناموفق — سفارش در وضعیت «ناموفق» قرار گرفت و به‌صورت خودکار تلاش مجدد می‌شود.\n"
             "برای تلاش فوری از دکمه زیر استفاده کنید.",
-            "اعلان خطای ارسال فوری کانفیگ خرید از کیف پول به ادمین همراه دکمه تلاش مجدد (متغیرها: {user_id}، {username}، {plan_title}، {amount}، {discount_line}، {tx_id}، {wallet_balance}، {panel_username}، {error})",
+            "اعلان خطای ارسال فوری کانفیگ خرید از کیف پول به ادمین همراه دکمه تلاش مجدد (متغیرها: {user_id}، {username}، {plan_title}، {amount}، {discount_line}، {tx_id}، {wallet_balance}، {payment_status}، {panel_username}، {error})",
         ),
         "admin_order_approved_text": (
             "✅ سفارش #{tx_id} توسط {admin} تایید شد.\n"
@@ -522,20 +550,20 @@ def get_default_texts() -> dict[str, tuple[str, str]]:
             "برای انصراف از دکمه زیر یا دستور /cancel استفاده کنید."
         , "پیام درخواست دلیل اختیاری بازگشت وجه از ادمین (متغیر: {tx_id})"),
         "admin_refund_done_text": (
-            "↩️ بازگشت وجه سفارش #{tx_id} توسط {admin} انجام شد.\n\n"
+            "↩️ نتیجه بازگشت وجه سفارش #{tx_id} توسط {admin}\n\n"
             "👤 کاربر: <code>{user_id}</code>\n"
-            "💵 مبلغ قابل بازگشت: {amount}\n"
+            "💵 {refund_result}\n"
             "💰 موجودی جدید کیف پول کاربر: {new_balance}\n"
             "📝 دلیل: {reason}\n"
-            "✅ وضعیت: سفارش لغو شد و پیام به کاربر ارسال شد."
-        , "متن نهایی اعلان ادمین پس از بازگشت وجه به کیف پول (متغیرها: {tx_id}، {admin}، {user_id}، {amount}، {new_balance}، {reason})"),
+            "{notification_status}"
+        , "نتیجه لغو سفارش (متغیرها: {tx_id}، {admin}، {user_id}، {amount}، {refund_result}، {new_balance}، {reason}، {notification_status})"),
         "purchase_refunded_text": (
-            "↩️ سفارش شما قابل انجام نبود و مبلغ {amount} به کیف پول شما بازگردانده شد.\n\n"
+            "↩️ سفارش شما لغو شد. {refund_result}\n\n"
             "💰 موجودی جدید کیف پول: {new_balance}\n"
             "🔢 شناسه سفارش: {tx_id}\n"
             "{reason_text}"
             "در صورت تمایل می‌توانید دوباره خرید خود را ثبت کنید."
-        , "پیام اطلاع‌رسانی لغو سفارش و بازگشت وجه به کیف پول کاربر (متغیرها: {first_name}، {amount}، {new_balance}، {tx_id}، {reason}، {reason_text})"),
+        , "پیام اطلاع‌رسانی لغو سفارش و بازگشت وجه به کیف پول کاربر (متغیرها: {first_name}، {amount}، {refund_result}، {new_balance}، {tx_id}، {reason}، {reason_text})"),
         "btn_admin_auto_approve_on": (
             "🟢 حالت تایید خودکار: روشن"
         , "برچسب دکمه پنل ادمین وقتی حالت تایید خودکار روشن است"),

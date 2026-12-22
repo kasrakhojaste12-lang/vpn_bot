@@ -132,11 +132,11 @@ def get_wallet_manage_action_kb() -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
-def get_referral_send_config_kb(user_id: int) -> InlineKeyboardMarkup:
+def get_referral_send_config_kb(user_id: int, invitee_id: int) -> InlineKeyboardMarkup:
     """دکمه ارسال جایزه دعوت (کانفیگ رایگان) به کاربر خاص"""
     builder = InlineKeyboardBuilder()
     builder.button(
         text="🎁 ارسال کانفیگ جایزه",
-        callback_data=ReferralSendConfigCallback(user_id=user_id).pack()
+        callback_data=ReferralSendConfigCallback(user_id=user_id, invitee_id=invitee_id).pack()
     )
     return builder.as_markup()

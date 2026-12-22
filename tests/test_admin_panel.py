@@ -28,7 +28,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.base import BaseSession
 from aiogram.enums import ParseMode
-from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.fsm.storage.memory import MemoryStorage, SimpleEventIsolation
 from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendMessage
 from aiogram.types import CallbackQuery, Chat, Message, MessageEntity, Update, User
 
@@ -1008,7 +1008,7 @@ def get_shared_dispatcher():
     if _SHARED_DP is None:
         from handlers import admin_handlers, common_handlers, membership_handlers, referral_handlers
         from middlewares import BanCheckMiddleware, MembershipGateMiddleware
-        dp = Dispatcher(storage=MemoryStorage())
+        dp = Dispatcher(storage=MemoryStorage(), events_isolation=SimpleEventIsolation())
         # همان میان‌افزارها و ترتیب main.py
         dp.message.middleware(BanCheckMiddleware())
         dp.callback_query.middleware(BanCheckMiddleware())
@@ -1192,8 +1192,9 @@ class BotReflectionTests(BasePanelTest):
         rows = self.keyboard_rows(edit)
         self.assertEqual([r[0]["text"] for r in rows],
                          ["✅ تایید و پرداخت از کیف پول", "🔙 انصراف", "🏷 کد تخفیف"])
-        self.assertEqual([r[0]["callback_data"] for r in rows],
-                         ["confirm_buy:vol_30", f"dm:{buy['id']}", "disc_apply:vol_30"])
+        self.assertRegex(rows[0][0]["callback_data"], r"^confirm_buy:[0-9a-f]{32}$")
+        self.assertEqual([r[0]["callback_data"] for r in rows[1:]],
+                         [f"dm:{buy['id']}", "disc_apply:vol_30"])
 
         # انصراف (goto به خرید) → برگشت به زیرمنوی دسته‌ها
         await self.feed_callback(rows[1][0]["callback_data"])
@@ -1604,8 +1605,9 @@ class BotReflectionTests(BasePanelTest):
         edit = self.last_method("EditMessageText")
         self.assertIn("📦 پلن انتخابی: ۳۰ گیگابایت", edit["payload"]["text"])
         rows = self.keyboard_rows(edit)
-        self.assertEqual([r[0]["callback_data"] for r in rows],
-                         [f"dm:{buy['id']}", "confirm_buy:vol_30", f"dm:{extra_id}", "disc_apply:vol_30"])
+        self.assertRegex(rows[1][0]["callback_data"], r"^confirm_buy:[0-9a-f]{32}$")
+        self.assertEqual([r[0]["callback_data"] for r in rows[:1] + rows[2:]],
+                         [f"dm:{buy['id']}", f"dm:{extra_id}", "disc_apply:vol_30"])
         if menu_service.native_style_enabled():
             self.assertEqual((rows[1][0]["text"], rows[1][0].get("style")), ("✅ پرداخت نهایی", "success"))
             self.assertEqual((rows[0][0]["text"], rows[0][0].get("style")), ("🔙 بازگشت به خرید", "danger"))

@@ -209,10 +209,10 @@ def _goto_target(item: dict) -> int:
         return 0
 
 
-def build_button(item: dict, plan_key: str | None = None):
+def build_button(item: dict, quote_token: str | None = None):
     """ساخت InlineKeyboardButton از یک ردیف menu_items. در صورت غیرقابل‌نمایش None.
 
-    plan_key فقط برای دکمه‌های confirm_purchase داخل «صفحه تأیید خرید» لازم است.
+    quote_token فقط برای دکمه‌های confirm_purchase داخل «صفحه تأیید خرید» لازم است.
     """
     if InlineKeyboardButton is None:
         return None
@@ -240,9 +240,9 @@ def build_button(item: dict, plan_key: str | None = None):
         else:
             kwargs["callback_data"] = DynamicBackCallback(target_id=0).pack()
     elif action_type == "confirm_purchase":
-        if not plan_key:
+        if not quote_token:
             return None
-        kwargs["callback_data"] = ConfirmPurchaseCallback(key=plan_key).pack()
+        kwargs["callback_data"] = ConfirmPurchaseCallback(key=quote_token).pack()
     elif action_type == "url":
         url = (item.get("url") or "").strip()
         if not url:
@@ -262,11 +262,11 @@ def build_button(item: dict, plan_key: str | None = None):
     return InlineKeyboardButton(**kwargs)
 
 
-def _rows_from_items(items: list[dict], plan_key: str | None = None) -> list[list]:
+def _rows_from_items(items: list[dict], quote_token: str | None = None) -> list[list]:
     """تبدیل لیست گزینه‌ها به ردیف‌های کیبورد بر اساس new_row"""
     rows: list[list] = []
     for item in items:
-        button = build_button(item, plan_key=plan_key)
+        button = build_button(item, quote_token=quote_token)
         if button is None:
             continue
         if not rows or int(item.get("new_row", 1)) == 1:
@@ -387,7 +387,10 @@ async def user_context(telegram_id: int | None, bot=None) -> dict:
     if not telegram_id:
         return {}
     user = await db.get_user(int(telegram_id))
-    balance = int(user["wallet_balance"]) if user else 0
+    wallet = await db.get_wallet_summary(telegram_id)
+    balance = format_toman(wallet["available"])
+    if wallet["held"]:
+        balance += f" (قابل‌استفاده)\n🔒 رزرو شده: {format_toman(wallet['held'])}"
     invite_count = int(user["invite_count"]) if user else 0
     try:
         target = int(getattr(config, "REFERRAL_BONUS_COUNT", 0) or 0)
@@ -398,7 +401,7 @@ async def user_context(telegram_id: int | None, bot=None) -> dict:
     link_user = username or "bot"
     invite_link = f"https://t.me/{link_user}?start=ref_{int(telegram_id)}"
     return {
-        "balance": format_toman(balance),
+        "balance": balance,
         "invite_count": str(invite_count),
         "remaining": str(remaining),
         "invite_link": invite_link,
@@ -539,7 +542,7 @@ async def plan_list_view(item: dict, extra: dict | None = None) -> tuple[str, ob
     return message, _markup(rows)
 
 
-async def confirm_purchase_view(plan: dict, balance: int,
+async def confirm_purchase_view(plan: dict, balance: int, quote_token: str,
                                 discount: dict | None = None) -> tuple[str, object]:
     """صفحه خلاصه پلن قبل از خرید: متن از گروه purchase_confirm و دکمه‌ها از فرزندان آن.
 
@@ -585,13 +588,13 @@ async def confirm_purchase_view(plan: dict, balance: int,
     if flow:
         children = await db.get_menu_children(int(flow["id"]), only_active=True)
         if any(c.get("action_type") == "confirm_purchase" for c in children):
-            rows = _rows_from_items(children, plan_key=plan_key)
+            rows = _rows_from_items(children, quote_token=quote_token)
 
     if not rows and InlineKeyboardButton is not None:
         rows = [
             [InlineKeyboardButton(
                 text="✅ تایید و پرداخت از کیف پول",
-                callback_data=ConfirmPurchaseCallback(key=plan_key).pack(),
+                callback_data=ConfirmPurchaseCallback(key=quote_token).pack(),
             )],
             [InlineKeyboardButton(text=await get_template("btn_back"), callback_data="menu_buy")],
         ]

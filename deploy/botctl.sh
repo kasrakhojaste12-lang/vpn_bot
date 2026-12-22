@@ -103,8 +103,9 @@ case "${1:-help}" in
     # Pre-update backup (best effort; do not block update if DB not initialized yet)
     systemctl start "$BACKUP_SERVICE" || echo "WARN: pre-update backup failed; continuing" >&2
 
-    if [ ! -f "$APP/config.py" ]; then
-      install -m 640 -o "$NAME" -g "$NAME" "$APP/config.example.py" "$APP/config.py"
+    if [ -f "$APP/config.example.py" ] && [ -f "$APP/config.py" ] && ! cmp -s "$APP/config.example.py" "$APP/config.py"; then
+      printf 'Local config.py differs from the original template. Back it up and migrate local values to .env before updating.\n' >&2
+      exit 1
     fi
     as_bot env GIT_TERMINAL_PROMPT=0 git -C "$APP" pull --ff-only
     as_bot "$VENV/bin/pip" install -q --upgrade pip wheel
@@ -131,6 +132,9 @@ case "${1:-help}" in
     CUR="$(as_bot git -C "$APP" rev-parse HEAD)"
     echo "Rolling back: $CUR -> $TARGET"
     as_bot git -C "$APP" reset --hard "$TARGET"
+    if [ ! -f "$APP/config.py" ] && [ -f "$APP/config.example.py" ]; then
+      install -m 640 -o "$NAME" -g "$NAME" "$APP/config.example.py" "$APP/config.py"
+    fi
     printf '%s\n' "$CUR" > "$BOT_DIR/.rollback_commit"
     chown root:root "$BOT_DIR/.rollback_commit"
     chmod 600 "$BOT_DIR/.rollback_commit"

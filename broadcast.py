@@ -106,6 +106,7 @@ class BroadcastManager:
         self._queue: asyncio.Queue | None = None
         self._bot = None
         self._loop = None
+        self.last_attempt_at = 0.0
 
     def ensure_worker(self, bot):
         try:
@@ -153,7 +154,7 @@ class BroadcastManager:
                 return
             broadcast_id = await queue.get()
             try:
-                await run_broadcast(bot, broadcast_id)
+                await run_broadcast(bot, broadcast_id, worker=self)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -231,42 +232,35 @@ async def _send_one(bot, broadcast: dict, chat_id: int) -> None:
         )
 
 
-async def run_broadcast(bot, broadcast_id: int) -> None:
+async def run_broadcast(bot, broadcast_id: int, *, worker: BroadcastManager = manager) -> None:
     """اجرای یک پیام همگانی؛ هیچ خطایی نباید کارگر را متوقف کند."""
-    broadcast = await db.get_broadcast(broadcast_id)
-    if not broadcast:
-        return
-    if broadcast.get("status") not in ("pending", "running"):
-        return
-    if bot is None:
-        await db.finish_broadcast_run(
-            broadcast_id, 0, 0, 0, status="failed", error="ربات در دسترس نیست"
-        )
-        return
-
-    recipients = await db.get_broadcast_recipient_ids(
-        broadcast["audience"], expiry_soon_days(), int(time.time())
-    )
-    await db.start_broadcast_run(broadcast_id, len(recipients))
-
     sent = failed = blocked = 0
-    processed = 0
-    last_saved = 0
+    processed = last_saved = 0
     interval = 1.0 / broadcast_rate()
-    last_attempt_at = 0.0
-    error_message: str | None = None
     try:
+        broadcast = await db.get_broadcast(broadcast_id)
+        if not broadcast or broadcast.get("status") != "pending":
+            return
+        if bot is None:
+            raise RuntimeError("ربات در دسترس نیست")
+        recipients = await db.get_broadcast_recipient_ids(
+            broadcast["audience"], expiry_soon_days(), int(time.time())
+        )
+        await db.start_broadcast_run(broadcast_id, len(recipients))
         for uid in recipients:
-            if last_attempt_at:
-                remaining = interval - (time.monotonic() - last_attempt_at)
-                if remaining > 0:
-                    await asyncio.sleep(remaining)
-
             outcome = "failed"
             retry_429 = 0
             retry_network = 0
             while True:
-                last_attempt_at = time.monotonic()
+                remaining = interval - (time.monotonic() - worker.last_attempt_at)
+                if remaining > 0:
+                    await asyncio.sleep(remaining)
+                # A ban may have arrived after recipient selection or during backoff.
+                user = await db.get_user(uid)
+                if not user or user["is_banned"] or user["bot_blocked"]:
+                    outcome = "blocked"
+                    break
+                worker.last_attempt_at = time.monotonic()
                 try:
                     await _send_one(bot, broadcast, uid)
                     outcome = "sent"
@@ -282,7 +276,6 @@ async def run_broadcast(bot, broadcast_id: int) -> None:
                         broadcast_id, wait_seconds, retry_429,
                     )
                     await asyncio.sleep(max(0.0, wait_seconds))
-                    last_attempt_at = 0.0
                     continue
                 except TelegramNetworkError:
                     retry_network += 1
@@ -290,7 +283,6 @@ async def run_broadcast(bot, broadcast_id: int) -> None:
                         outcome = "failed"
                         break
                     await asyncio.sleep(min(2.0 * retry_network, 5.0))
-                    last_attempt_at = 0.0
                     continue
                 except Exception as exc:
                     if _is_blocked_error(exc):

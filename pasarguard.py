@@ -298,7 +298,10 @@ class PasarGuardClient:
                        params: dict | None = None, expect_json: bool = True,
                        retries: int | None = None):
         url = f"{self.base_url}{path}"
+        # A lost write response is ambiguous. Reconcile it at order level before retrying.
         max_retries = self.retries if retries is None else max(0, int(retries))
+        if method != "GET":
+            max_retries = 0
         refreshed = False
         attempt = 0
         while True:
@@ -306,7 +309,11 @@ class PasarGuardClient:
             headers = self._auth_headers(token)
             try:
                 async with aiohttp.ClientSession(timeout=self.timeout) as session:
-                    async with session.request(method, url, json=json_body, params=params, headers=headers) as resp:
+                    # aiohttp also retries PUT on disconnect independently of our own loop.
+                    if method != "GET" and hasattr(session, "_retry_connection"):
+                        session._retry_connection = False
+                    async with session.request(method, url, json=json_body, params=params, headers=headers,
+                                               allow_redirects=method == "GET") as resp:
                         status = resp.status
                         logger.info("PasarGuard API: %s %s -> %s", method, path, status)
                         if status == 401:
@@ -430,8 +437,6 @@ class PasarGuardClient:
             payload["note"] = str(note)[:500]
         if hwid_limit is not None:
             payload["hwid_limit"] = max(0, int(hwid_limit))
-        # retry روی خطای شبکه برای create انجام می‌شود؛ provisioning پیش از create وجود کاربر را
-        # بررسی می‌کند و 409 را هم به‌عنوان «از قبل ساخته شده» مدیریت می‌کند.
         data = await self._request("POST", "/api/user", json_body=payload)
         return data if isinstance(data, dict) else {}
 

@@ -9,6 +9,11 @@
     python scripts/refund_orders.py --refund 3 4 --confirm
     python scripts/refund_orders.py --refund-all --confirm
 
+پس از بررسی مستقل نتیجه ارسال دستی (بدون ارسال مجدد):
+
+    python scripts/refund_orders.py --manual-delivered 3 --confirm
+    python scripts/refund_orders.py --manual-not-delivered 3 --confirm
+
 هیچ بازپرداختی به‌صورت خودکار انجام نمی‌شود و عملیات idempotent است.
 """
 from __future__ import annotations
@@ -23,6 +28,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import database as db  # noqa: E402
+import services  # noqa: E402
 from config import format_toman  # noqa: E402
 
 
@@ -48,7 +54,21 @@ def _print_candidates(candidates: list[dict]) -> None:
 
 
 async def _run(args) -> int:
-    await db.init_db()
+    if not Path(db.DB_NAME).is_file():
+        print("پایگاه داده یافت نشد. ابتدا مسیر DB_NAME و راه‌اندازی ربات را بررسی کنید.")
+        return 1
+    if args.manual_delivered is not None or args.manual_not_delivered is not None:
+        if not args.confirm:
+            print("فقط پس از بررسی مستقل نتیجه ارسال، --confirm را وارد کنید.")
+            return 2
+        delivered = args.manual_delivered is not None
+        tx_id = args.manual_delivered if delivered else args.manual_not_delivered
+        if not await db.reconcile_manual_delivery(tx_id, delivered):
+            print(f"❌ سفارش #{tx_id}: ارسال نامشخص یافت نشد یا امکان تسویه وجود ندارد.")
+            return 1
+        print("✅ تحویل ثبت و پرداخت نهایی شد." if delivered else "✅ سفارش به صف تحویل دستی برگشت؛ مبلغ همچنان رزرو است.")
+        return 0
+
     candidates = await db.find_refund_candidates()
     _print_candidates(candidates)
 
@@ -72,22 +92,24 @@ async def _run(args) -> int:
 
     failures = 0
     for tx_id in ids:
-        result = await db.refund_purchase_order(
-            tx_id, admin_username="refund_orders.py",
-            reason="بازپرداخت سفارش تحویل‌نشده (اسکریپت CLI)",
-        )
-        if not result.get("ok"):
-            failures += 1
-            print(f"❌ سفارش #{tx_id}: بازپرداخت ناموفق — {result.get('error')}")
+        try:
+            result = await services.refund_order_to_wallet(
+                None, tx_id, admin_username="refund_orders.py",
+                reason="بازپرداخت سفارش تحویل‌نشده (اسکریپت CLI)",
+            )
+        except services.RefundError as exc:
+            if exc.code == "already_refunded":
+                print(f"ℹ️ سفارش #{tx_id}: قبلاً بازپرداخت/لغو شده بود (بدون تغییر).")
+            else:
+                failures += 1
+                print(f"❌ سفارش #{tx_id}: بازپرداخت ناموفق — {exc}")
             continue
-        if result.get("already"):
-            print(f"ℹ️ سفارش #{tx_id}: قبلاً بازپرداخت/لغو شده بود (بدون تغییر).")
-        elif result.get("action") == "refunded":
+        if result.get("action") == "refunded":
             print(
                 f"✅ سفارش #{tx_id}: مبلغ {format_toman(int(result.get('credited') or 0))} "
                 f"به کیف پول کاربر برگشت؛ موجودی جدید: {format_toman(int(result.get('balance') or 0))}"
             )
-        elif result.get("action") == "released_hold":
+        elif result.get("action") == "refunded_hold":
             print(f"✅ سفارش #{tx_id}: هولد رزرو آزاد و سفارش لغو شد (مبلغی کسر نشده بود).")
         else:
             print(f"✅ سفارش #{tx_id}: لغو شد.")
@@ -96,9 +118,14 @@ async def _run(args) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="بازپرداخت امن سفارش‌های تحویل‌نشده به کیف پول")
-    parser.add_argument("--refund", nargs="+", type=int, metavar="TX_ID",
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--manual-delivered", type=int, metavar="TX_ID",
+                         help="فقط پس از بررسی تحویل: مبلغ سفارش نامشخص را نهایی کنید")
+    actions.add_argument("--manual-not-delivered", type=int, metavar="TX_ID",
+                         help="فقط پس از بررسی عدم تحویل: سفارش نامشخص را به صف برگردانید")
+    actions.add_argument("--refund", nargs="+", type=int, metavar="TX_ID",
                         help="شناسه تراکنش/سفارش‌هایی که باید بازپرداخت شوند")
-    parser.add_argument("--refund-all", action="store_true",
+    actions.add_argument("--refund-all", action="store_true",
                         help="بازپرداخت همه سفارش‌های کسرشده و تحویل‌نشده (نیازمند --confirm)")
     parser.add_argument("--confirm", action="store_true",
                         help="تایید صریح برای اعمال تغییرات")

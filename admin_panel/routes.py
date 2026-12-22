@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import hmac
 import html
 import json
@@ -79,11 +80,12 @@ PLACEHOLDER_RE = re.compile(r"\{[a-zA-Z_][a-zA-Z0-9_]*\}")
 VALID_TX_TYPES = {"charge", "purchase"}
 VALID_TX_STATUSES = {
     "pending", "approved", "rejected", "awaiting_delivery", "delivered",
-    "provisioned", "failed", "cancelled",
+    "provisioned", "failed", "cancelled", "delivering", "delivery_uncertain", "refund_pending",
 }
+_CATALOG_LOCK = web.AppKey("catalog_lock", asyncio.Lock)
 
 CSP_HEADER = (
-    "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+    "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
     "script-src 'self'; connect-src 'self'; font-src 'self'; object-src 'none'; "
     "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 )
@@ -212,7 +214,19 @@ async def admin_middleware(request: web.Request, handler):
                 elif not _same_origin(request):
                     blocked = _api_error_response("درخواست از مبدأ نامعتبر است.", 403)
 
-        response = blocked if blocked is not None else await handler(request)
+        if blocked is not None:
+            response = blocked
+        elif request.method in ('POST', 'PUT', 'DELETE') and path.startswith(
+            ('/admin/api/menu', '/admin/api/plans', '/admin/api/discounts')
+        ):
+            # Never keep other admins waiting for this request to finish uploading.
+            if request.method != 'DELETE':
+                request['catalog_payload'] = await read_json(request)
+            # Keep link validation and the corresponding edit together across admin sessions.
+            async with request.app[_CATALOG_LOCK]:
+                response = await handler(request)
+        else:
+            response = await handler(request)
     except ApiError as e:
         response = _api_error_response(e.message, e.status, e.fields)
     except web.HTTPException as e:
@@ -254,14 +268,18 @@ def _as_bool(value, default: bool = False) -> int:
 
 
 async def read_json(request: web.Request) -> dict:
+    if 'catalog_payload' in request:
+        return request['catalog_payload']
     ctype = (request.content_type or "").lower()
     if ctype != "application/json":
         raise ApiError("نوع محتوای درخواست باید application/json باشد.", 415)
     if request.content_length is not None and request.content_length > MAX_JSON_BYTES:
         raise ApiError("حجم درخواست بیش از حد مجاز است.", 413)
-    raw = await request.content.read(MAX_JSON_BYTES + 1)
-    if len(raw) > MAX_JSON_BYTES:
-        raise ApiError("حجم درخواست بیش از حد مجاز است.", 413)
+    raw = bytearray()
+    async for chunk in request.content.iter_chunked(8192):
+        if len(raw) + len(chunk) > MAX_JSON_BYTES:
+            raise ApiError("حجم درخواست بیش از حد مجاز است.", 413)
+        raw.extend(chunk)
     try:
         data = json.loads(raw.decode("utf-8")) if raw else {}
     except (ValueError, UnicodeDecodeError):
@@ -454,6 +472,7 @@ async def api_meta(request: web.Request) -> web.Response:
     meta["preview_welcome"] = await menu_service.get_template("welcome")
     meta["preview_btn_back"] = await menu_service.get_template("btn_back")
     meta["preview_btn_back_main"] = await menu_service.get_template("btn_back_main")
+    meta["preview_btn_apply_discount"] = await menu_service.get_template("btn_apply_discount")
     return web.json_response(meta)
 
 
@@ -538,6 +557,8 @@ async def _validate_menu_payload(data: dict, item_id: int | None = None,
             target_item = await db.get_menu_item(target)
             if not target_item:
                 errors["action_key"] = "منوی مقصد یافت نشد."
+            elif not target_item["is_active"]:
+                errors["action_key"] = "منوی مقصد غیرفعال است."
             elif target_item["action_type"] not in menu_service.GOTO_TARGET_TYPES:
                 errors["action_key"] = "مقصد پرش باید یک زیرمنو، گزینه متنی یا لیست پلن باشد."
             elif item_id is not None and target == item_id:
@@ -636,6 +657,14 @@ async def api_menu_create(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "item": item}, status=201)
 
 
+async def _protect_link_targets(target_ids: set[int]) -> None:
+    keys = {str(item_id) for item_id in target_ids}
+    for item in await db.get_all_menu_items():
+        if (item['action_type'] == 'goto' and item['action_key'] in keys
+                and item['id'] not in target_ids):
+            raise ApiError(f"ابتدا مقصد دکمه پرش «{item['label']}» را تغییر دهید.", 409)
+
+
 async def api_menu_update(request: web.Request) -> web.Response:
     item_id = _int_param(request, "id")
     existing = await db.get_menu_item(item_id)
@@ -663,6 +692,9 @@ async def api_menu_update(request: web.Request) -> web.Response:
                 message = "حداقل یک دکمه «تأیید خرید» فعال باید در صفحه تأیید خرید باقی بماند."
                 field = "is_active" if cleaned["action_type"] == "confirm_purchase" else "action_type"
                 raise ApiError(message, 400, {field: message})
+
+    if not cleaned['is_active'] or cleaned['action_type'] not in menu_service.GOTO_TARGET_TYPES:
+        await _protect_link_targets({item_id})
 
     if cleaned["parent_id"] != existing["parent_id"]:
         siblings = await db.get_menu_children(cleaned["parent_id"])
@@ -695,6 +727,7 @@ async def api_menu_delete(request: web.Request) -> web.Response:
                 400,
             )
 
+    await _protect_link_targets({item_id, *descendants})
     deleted = await db.delete_menu_item(item_id)
     logger.info("گزینه منو حذف شد: #%s (تعداد حذف‌شده: %s)", item_id, deleted)
     return web.json_response({"ok": True, "deleted": deleted})
@@ -1228,11 +1261,17 @@ async def api_user_detail(request: web.Request) -> web.Response:
     if not user:
         raise ApiError("کاربر یافت نشد.", 404)
     user["is_banned"] = bool(user["is_banned"])
-    user["balance_text"] = format_toman(int(user["wallet_balance"] or 0))
+    wallet = await db.get_wallet_summary(tg_id)
+    user["balance_text"] = format_toman(wallet["balance"])
+    user["held_text"] = format_toman(wallet["held"])
+    user["available_text"] = format_toman(wallet["available"])
     txs = await db.get_user_transactions(tg_id, limit=100)
     history_map = await db.get_order_history_map([int(t["id"]) for t in txs])
     for tx in txs:
-        tx["amount_text"] = format_toman(int(tx["amount"])) if tx["amount"] else "—"
+        tx["amount_text"] = format_toman(tx["amount"]) if tx["type"] == "purchase" or tx["amount"] else "—"
+        if tx.get("plan_snapshot"):
+            tx["plan_title"] = ((await db.get_order_plan(tx)) or {}).get("title")
+        tx.pop("plan_snapshot", None)
         tx["has_receipt"] = bool(tx.get("receipt_photo_id"))
         tx.pop("receipt_photo_id", None)
         tx["auto_approved"] = (str(tx.get("approval_mode") or "").lower() == "auto")
@@ -1276,7 +1315,7 @@ async def api_transactions_list(request: web.Request) -> web.Response:
     rows, total = await db.list_transactions(tx_type, status, per_page, (page - 1) * per_page)
     history_map = await db.get_order_history_map([int(r["id"]) for r in rows])
     for row in rows:
-        row["amount_text"] = format_toman(int(row["amount"])) if row["amount"] else "—"
+        row["amount_text"] = format_toman(row["amount"]) if row["type"] == "purchase" or row["amount"] else "—"
         row["has_receipt"] = bool(row.get("receipt_photo_id"))
         row.pop("receipt_photo_id", None)
         row["refunded_amount_text"] = (
@@ -1387,7 +1426,10 @@ def _validate_plan_payload(data: dict) -> dict:
 
 async def api_plans_list(request: web.Request) -> web.Response:
     plans = await db.list_plans()
+    duration = await menu_service.get_template("plan_duration_label")
+    no_expiry = await menu_service.get_template("plan_no_expiry_label")
     for plan in plans:
+        plan["duration_text"] = await menu_service.plan_duration_text(plan, duration, no_expiry)
         plan["price_text"] = format_toman(int(plan["price"]))
     return web.json_response({"plans": plans})
 
@@ -1428,7 +1470,11 @@ async def api_plan_delete(request: web.Request) -> web.Response:
     key = request.match_info.get("key", "")
     if not PLAN_KEY_RE.match(key):
         raise ApiError("کلید پلن نامعتبر است.", 400)
-    if not await db.delete_plan(key):
+    try:
+        deleted = await db.delete_plan(key)
+    except ValueError as exc:
+        raise ApiError(str(exc), 409) from exc
+    if not deleted:
         raise ApiError("پلن یافت نشد.", 404)
     logger.info("پلن حذف شد: %s", key)
     return web.json_response({"ok": True})
@@ -1618,6 +1664,18 @@ async def api_panel_groups(request: web.Request) -> web.Response:
 
 # ===================== تایید/تلاش مجدد سفارش (ساخت خودکار کانفیگ) =====================
 
+async def _close_admin_order_messages(bot, tx_id: int, username: str | None, result: dict) -> None:
+    # Failed attempts already sent a fresh Retry/Refund keyboard. Only clear it on success.
+    try:
+        text = await menu_service.text(
+            "admin_order_approved_text", tx_id=str(tx_id),
+            admin=html.escape(username or "پنل وب"), result="✅ " + html.escape(result.get("message") or ""),
+        )
+        await provisioning.edit_admin_order_messages(bot, tx_id, text, reply_markup=None)
+    except Exception:
+        logger.exception("خطا در ویرایش پیام سفارش #%s", tx_id)
+
+
 async def api_order_approve(request: web.Request) -> web.Response:
     tx_id = _int_param(request, "id")
     bot = request.app.get("bot")
@@ -1630,16 +1688,8 @@ async def api_order_approve(request: web.Request) -> web.Response:
     except provisioning.ProvisioningError as exc:
         raise ApiError(str(exc), 409)
     tx = await db.get_transaction(tx_id)
-    try:
-        detail = f"✅ {result.get('message')}" if result.get("ok") else f"❌ {result.get('message')}"
-        text = await menu_service.text(
-            "admin_order_approved_text",
-            tx_id=str(tx_id), admin=html.escape(str(admin_username or "پنل وب")),
-            result=html.escape(str(detail)),
-        )
-        await provisioning.edit_admin_order_messages(bot, tx_id, text, reply_markup=None)
-    except Exception:
-        pass
+    if result.get('ok'):
+        await _close_admin_order_messages(bot, tx_id, admin_username, result)
     logger.info("سفارش %s از پنل وب تایید شد: %s", tx_id, result.get("status"))
     return web.json_response({
         "ok": bool(result.get("ok")),
@@ -1659,16 +1709,8 @@ async def api_order_retry(request: web.Request) -> web.Response:
     except provisioning.ProvisioningError as exc:
         raise ApiError(str(exc), 409)
     tx = await db.get_transaction(tx_id)
-    try:
-        detail = f"✅ {result.get('message')}" if result.get("ok") else f"❌ {result.get('message')}"
-        text = await menu_service.text(
-            "admin_order_approved_text",
-            tx_id=str(tx_id), admin=html.escape(str(admin_username or "پنل وب")),
-            result=html.escape(str(detail)),
-        )
-        await provisioning.edit_admin_order_messages(bot, tx_id, text, reply_markup=None)
-    except Exception:
-        pass
+    if result.get('ok'):
+        await _close_admin_order_messages(bot, tx_id, admin_username, result)
     logger.info("تلاش مجدد سفارش %s از پنل وب: %s", tx_id, result.get("status"))
     return web.json_response({
         "ok": bool(result.get("ok")),
@@ -1772,21 +1814,24 @@ async def api_order_refund(request: web.Request) -> web.Response:
         code = exc.code or ""
         if code in ("not_found",):
             raise ApiError(str(exc), 404)
-        if code in ("already_delivered", "already_refunded", "in_progress"):
+        if code in ("already_delivered", "already_refunded", "in_progress", "reconciliation_required"):
             raise ApiError(str(exc), 409)
+        if code == "panel_cleanup_failed":
+            raise ApiError(str(exc), 502)
         raise ApiError(str(exc), 400)
     credited = int(result.get("credited") or 0)
-    if result.get("action") == "refunded":
+    released = int(result.get('released_amount') or 0)
+    if released:
         message = (
-            f"✅ مبلغ {format_toman(credited)} به کیف پول کاربر بازگردانده شد و سفارش لغو شد."
-        )
-    elif result.get("action") == "refunded_hold":
-        message = (
-            f"✅ رزرو مبلغ {format_toman(int(result.get('amount') or 0))} آزاد شد و به "
+            f"✅ رزرو مبلغ {format_toman(released)} آزاد شد و به "
             "موجودی قابل‌استفاده کیف پول کاربر برگشت؛ سفارش لغو شد."
         )
+    elif credited:
+        message = f"✅ مبلغ {format_toman(credited)} به کیف پول کاربر بازگردانده شد و سفارش لغو شد."
     else:
-        message = "✅ سفارش لغو شد و پیام به کاربر ارسال شد."
+        message = "✅ سفارش لغو شد؛ مبلغی از کیف پول کسر نشده بود."
+    if not result.get("customer_notified"):
+        message += " ارسال پیام به کاربر ناموفق بود."
     logger.info("سفارش %s توسط پنل بازگشت وجه/لغو شد: %s", tx_id, result.get("action"))
     tx = await db.get_transaction(tx_id)
     return web.json_response({
@@ -2252,6 +2297,7 @@ async def _on_startup(app: web.Application) -> None:
 
 def register_admin_routes(app: web.Application) -> None:
     """ثبت همه مسیرهای پنل مدیریت روی اپلیکیشن اصلی aiohttp"""
+    app[_CATALOG_LOCK] = asyncio.Lock()
     router = app.router
 
     router.add_get("/admin", admin_redirect)

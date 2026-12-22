@@ -10,8 +10,8 @@
     --bg: var(--tg-theme-bg-color, #f4f5f7);
     --card: var(--tg-theme-secondary-bg-color, #ffffff);
     --text: var(--tg-theme-text-color, #1c1c1e);
-    --hint: var(--tg-theme-hint-color, #8a8a8e);
-    --accent: var(--tg-theme-button-color, #2481cc);
+    --hint: var(--tg-theme-hint-color, #5c626a);
+    --accent: var(--tg-theme-button-color, #1766a8);
     --accent-text: var(--tg-theme-button-text-color, #ffffff);
     --ok: #2e9e5b;
     --bad: #d14343;
@@ -27,7 +27,7 @@
     padding: 16px; background: var(--accent); color: var(--accent-text);
     border-radius: 0 0 var(--radius) var(--radius);
   }
-  header h1 { margin: 0 0 4px; font-size: 18px; }
+  header h1 { margin: 0 0 4px; font-size: 20px; overflow-wrap: anywhere; text-wrap: balance; }
   header .sub { opacity: .9; font-size: 13px; }
   main { padding: 12px; }
   .card {
@@ -101,6 +101,7 @@
   <header>
     <h1 id="hello">خوش آمدید</h1>
     <div class="sub" id="balance-line">در حال بارگذاری...</div>
+    <button id="retry-checkout" class="hidden" type="button">بررسی سفارش قبلی</button>
   </header>
 
   <main>
@@ -118,7 +119,7 @@
     <!-- ===================== سرویس‌ها ===================== -->
     <section data-tab="services" class="hidden">
       <div class="card">
-        <h2>📦 سرویس‌های فعال</h2>
+        <h2>📦 سرویس‌های من</h2>
         <div id="services"></div>
       </div>
       <div class="card">
@@ -235,7 +236,9 @@
           : opts.body ? JSON.stringify(opts.body) : undefined,
     });
     let data = {};
-    try { data = await res.json(); } catch (_) {}
+    try { data = await res.json(); } catch (_) {
+      throw new Error("پاسخ سرور نامعتبر است؛ وضعیت سفارش را بررسی کنید.");
+    }
     if (!res.ok) {
       const err = new Error(data.error || ("HTTP " + res.status));
       err.status = res.status; err.data = data;
@@ -252,6 +255,9 @@
     insufficient_balance: "موجودی کیف پول کافی نیست.",
     file_too_large: "حجم فایل بیش از حد مجاز است.",
     receipt_missing: "فیش انتخاب نشده است.",
+    invalid_intent: "شناسهٔ سفارش نامعتبر است.",
+    quote_changed: "قیمت یا مشخصات پلن تغییر کرده است. دوباره انتخاب کنید.",
+    invalid_amount: "مبلغ را به تومان و به صورت عدد صحیح وارد کنید.",
     forbidden: "دسترسی ادمین ندارید.",
   };
   function errText(e) { return ERRORS[e.message] || e.message; }
@@ -260,16 +266,22 @@
   function showTab(name) {
     document.querySelectorAll("[data-tab]").forEach(s => s.classList.toggle("hidden", s.dataset.tab !== name));
     document.querySelectorAll("nav [data-go]").forEach(b => b.classList.toggle("active", b.dataset.go === name));
-    if (name === "services") loadServices();
-    if (name === "wallet") loadWallet();
-    if (name === "admin") loadAdmin();
+    const loader = { services: loadServices, wallet: loadWallet, admin: loadAdmin, buy: loadPlans }[name];
+    if (loader) loader().catch(e => alertMsg(errText(e)));
     window.scrollTo(0, 0);
   }
   document.querySelectorAll("nav [data-go]").forEach(b =>
     b.addEventListener("click", () => showTab(b.dataset.go)));
 
   // ---------- خرید ----------
+  async function loadPlans() {
+    plansCache = (await api("/api/plans")).plans;
+    if (!plansCache.some(p => p.key === selectedPlan)) selectedPlan = null;
+    renderPlans();
+  }
+
   function renderPlans() {
+    document.getElementById("buy-btn").disabled = !selectedPlan || checkoutBusy;
     const box = document.getElementById("plans");
     box.innerHTML = plansCache.map(p => `
       <div class="plan ${selectedPlan === p.key ? "selected" : ""}" data-key="${esc(p.key)}">
@@ -280,12 +292,33 @@
         <div class="price">${esc(p.price_text)}</div>
       </div>`).join("");
     box.querySelectorAll(".plan").forEach(el => el.addEventListener("click", () => {
+      if (checkoutBusy) return;
       selectedPlan = el.dataset.key; renderPlans();
-      document.getElementById("buy-btn").disabled = false;
     }));
   }
 
-  let buyIntent = null;
+  let checkoutBusy = false;
+  const retryCheckout = document.getElementById("retry-checkout");
+  function pendingKey() { return "vpn:pending:" + me.id; }
+  function pendingOrder() {
+    try {
+      const order = JSON.parse(localStorage.getItem(pendingKey()) || "null");
+      if (order && (order.uid !== me.id || !/^web-(buy|renew):[a-z0-9-]+$/.test(order.idempotency_key))) {
+        throw new Error();
+      }
+      return order;
+    } catch (_) {
+      throw new Error("وضعیت سفارش قبلی خوانده نشد. برای جلوگیری از پرداخت تکراری، ذخیره‌سازی مرورگر را فعال کنید یا با پشتیبانی تماس بگیرید.");
+    }
+  }
+  function savePending(order) {
+    try {
+      if (order) localStorage.setItem(pendingKey(), JSON.stringify(order));
+      else localStorage.removeItem(pendingKey());
+    } catch (_) {
+      throw new Error("برای پیگیری امن سفارش، دسترسی به ذخیره‌سازی مرورگر لازم است. وضعیت پرداخت را در کیف پول بررسی کنید.");
+    }
+  }
   function newIdempotencyKey(prefix) {
     const rand = (window.crypto && crypto.randomUUID)
       ? crypto.randomUUID()
@@ -293,38 +326,96 @@
     return prefix + ":" + rand;
   }
 
-  async function buySelected() {
-    if (!selectedPlan) return;
-    const plan = plansCache.find(p => p.key === selectedPlan);
-    const codeInput = document.getElementById("discount-code");
-    const discountCode = codeInput ? codeInput.value.trim() : "";
-    const ok = await confirmDialog(`خرید ${plan.title} به مبلغ ${plan.price_text} از کیف پول؟` + (discountCode ? `\nکد تخفیف: ${discountCode}` : ""));
-    if (!ok) return;
-    const btn = document.getElementById("buy-btn");
-    if (btn.disabled) return;
-    btn.disabled = true;
-    const intentSig = selectedPlan + "|" + discountCode;
-    if (!buyIntent || buyIntent.sig !== intentSig) {
-      buyIntent = { sig: intentSig, key: newIdempotencyKey("web-buy") };
-    }
+  function buySelected() {
+    if (selectedPlan) checkout({plan_key: selectedPlan,
+      discount_code: document.getElementById("discount-code").value.trim()});
+  }
+  retryCheckout.onclick = () => checkout(null);
+
+  function confirmTerms(order, retry) {
+    const plan = order.expected_plan;
+    const action = order.tx_id ? `تمدید سرویس سفارش ${order.tx_id}` : "خرید";
+    const size = plan.volume_gb ? `${plan.volume_gb} گیگابایت` : "نامحدود";
+    const period = plan.duration_days ? `${plan.duration_days} روزه` : "بدون انقضا";
+    return confirmDialog(`${retry ? 'تلاش مجدد: ' : ''}${action} ${plan.title} (${size}، ${period})${order.discount_code ? "\nکد تخفیف: " + order.discount_code : ""}\nمبلغ نهایی: ${order.amount_text} از کیف پول؟`);
+  }
+
+  async function checkout(selection) {
+    if (checkoutBusy) return;
+    checkoutBusy = true;
+    retryCheckout.disabled = true;
+    document.getElementById("buy-btn").disabled = true;
+    let order, submitting = false;
     try {
-      const body = { plan_key: selectedPlan, idempotency_key: buyIntent.key };
-      if (discountCode) body.discount_code = discountCode;
-      const r = await api("/api/buy", { body });
-      if (r.instant && (r.status === "provisioned" || r.status === "delivered")) {
-        toast(`✅ سفارش ثبت شد (شماره ${r.tx_id})${r.amount_text ? " — مبلغ پرداختی: " + r.amount_text : ""}. کانفیگ به‌صورت فوری در ربات ارسال شد.`);
-      } else if (r.instant) {
-        toast(`⏳ سفارش ثبت شد (شماره ${r.tx_id}). کانفیگ در حال آماده‌سازی است و در ربات ارسال می‌شود.`);
+      // Resolve an uncertain response before creating another order, even after a reload.
+      order = pendingOrder();
+      let result;
+      if (order) {
+        result = await api("/api/order-status", {body: {idempotency_key: order.idempotency_key}});
+        if (selection && result.ok === false) {
+          return alertMsg("ابتدا سفارش قبلی را با دکمهٔ بررسی سفارش قبلی پیگیری کنید.");
+        }
+      } else if (selection) {
+        const quote = await api("/api/quote", {body: selection});
+        order = {...selection, ...quote, uid: me.id, idempotency_key: newIdempotencyKey(selection.tx_id ? "web-renew" : "web-buy")};
       } else {
-        toast(`✅ سفارش ثبت شد (شماره ${r.tx_id})${r.amount_text ? " — مبلغ پرداختی: " + r.amount_text : ""}. پس از بررسی، کانفیگ در ربات ارسال می‌شود.`);
+        retryCheckout.classList.add("hidden");
+        return;
       }
-      buyIntent = null;
-      selectedPlan = null; if (codeInput) codeInput.value = "";
-      renderPlans(); await refreshMe();
+      if (!result || result.ok === false) {
+        const accepted = await confirmTerms(order, !!result);
+        const previous = pendingOrder();
+        if ((previous && previous.idempotency_key !== order.idempotency_key) || (result && !previous)) {
+          return alertMsg("وضعیت سفارش قبلی تغییر کرده است. دوباره بررسی کنید.");
+        }
+        if (accepted) {
+          savePending(order);
+          submitting = true;
+          result = await api(order.tx_id ? "/api/renew" : "/api/buy", {body: order});
+        } else if (result && await confirmDialog("درخواست ثبت‌نشدهٔ قبلی کنار گذاشته شود؟ سفارش ثبت‌شده لغو نخواهد شد.")) {
+          result = await api("/api/abandon-order", {body: {idempotency_key: order.idempotency_key}});
+          if (result.abandoned) {
+            if (pendingOrder()?.idempotency_key === order.idempotency_key) savePending(null);
+            return toast("درخواست قبلی لغو شد.");
+          }
+        } else return;
+      }
+      if (!result.ok || !result.tx_id || result.uid !== me.id || result.idempotency_key !== order.idempotency_key) {
+        throw new Error("وضعیت سفارش مشخص نیست.");
+      }
+      if (pendingOrder()?.idempotency_key === order.idempotency_key) savePending(null);
+      if (order.tx_id) {
+        document.querySelectorAll("[data-renew]").forEach(button => {
+          if (Number(button.dataset.renew) === order.tx_id) button.disabled = true;
+        });
+      }
+      selectedPlan = null;
+      document.getElementById("discount-code").value = "";
+      renderPlans();
+      const status = {
+        provisioned: "✅ تحویل شد", delivered: "✅ تحویل شد",
+        cancelled: "لغو شد", failed: "تحویل ناموفق بود؛ در حال بررسی",
+        awaiting_delivery: "در انتظار بررسی پشتیبانی", delivery_uncertain: "تحویل در حال بررسی است",
+        refund_pending: "در انتظار بازپرداخت",
+      };
+      toast(`سفارش ${result.tx_id} · ${result.amount_text} · ${status[result.status] || "در حال پردازش"}`);
+      refreshMe().catch(() => alertMsg("وضعیت سفارش ثبت شد. برای دیدن موجودی جدید کیف پول را باز کنید."));
     } catch (e) {
+      // A retry can be rejected while its original request is still in flight.
+      if (submitting && [400, 402, 409].includes(e.status) && e.data?.error) {
+        try {
+          const check = await api("/api/abandon-order", {body: {idempotency_key: order.idempotency_key}});
+          if (check.abandoned && pendingOrder()?.idempotency_key === order.idempotency_key) savePending(null);
+          else return alertMsg("وضعیت سفارش قبلی را بررسی کنید.");
+        } catch (_) { return alertMsg("وضعیت سفارش قبلی را بررسی کنید."); }
+      }
+      if (e.status === 409) loadPlans().catch(() => {});
       alertMsg(errText(e));
     } finally {
-      btn.disabled = !selectedPlan;
+      checkoutBusy = false;
+      retryCheckout.disabled = false;
+      document.getElementById("buy-btn").disabled = !selectedPlan;
+      try { retryCheckout.classList.toggle("hidden", !pendingOrder()); } catch (_) {}
     }
   }
 
@@ -336,39 +427,20 @@
   // ---------- سرویس‌ها و تمدید ----------
   async function loadServices() {
     const { services } = await api("/api/services");
+    const label = s => `${esc(s.title)} · ${esc(s.username || '#' + s.id)}`;
     document.getElementById("services").innerHTML = services.length
-      ? services.map(s => `<div class="row"><span>${esc(s.title)}</span><span class="muted">${esc(s.created_at)}</span></div>`).join("")
-      : `<p class="muted">سرویس فعالی ندارید.</p>`;
-    document.getElementById("renew-list").innerHTML = services.length
-      ? services.map(s => `<button class="secondary" style="margin-bottom:8px" data-renew="${s.id}">♻️ تمدید ${esc(s.title)}</button>`).join("")
-      : "";
-    const renewIntents = new Map();
-    document.querySelectorAll("[data-renew]").forEach(b => b.addEventListener("click", async () => {
-      if (b.disabled) return;
-      const ok = await confirmDialog("تمدید این سرویس از کیف پول انجام شود؟");
-      if (!ok) return;
-      if (b.disabled) return;
-      b.disabled = true;
-      const txId = Number(b.dataset.renew);
-      if (!renewIntents.has(txId)) renewIntents.set(txId, newIdempotencyKey("web-renew"));
-      try {
-        const r = await api("/api/renew", { body: { tx_id: txId, idempotency_key: renewIntents.get(txId) } });
-        renewIntents.delete(txId);
-        if (r.instant && (r.status === "provisioned" || r.status === "delivered")) {
-          toast(`✅ تمدید شد (شماره ${r.tx_id}) و کانفیگ به‌صورت فوری در ربات ارسال شد.`);
-        } else if (r.instant) {
-          toast(`⏳ تمدید ثبت شد (شماره ${r.tx_id}). کانفیگ در حال آماده‌سازی است.`);
-        } else {
-          toast(`✅ تمدید ثبت شد (شماره ${r.tx_id}).`);
-        }
-        await refreshMe();
-      } catch (e) { alertMsg(errText(e)); b.disabled = false; }
+      ? services.map(s => `<div class="row"><span>${label(s)}</span><span class="muted">${esc(s.status_text)} ${esc(s.expiry_text)}</span></div>`).join("")
+      : `<p class="muted">سرویسی ندارید.</p>`;
+    document.getElementById("renew-list").innerHTML = services.filter(s => s.renewable)
+      .map(s => `<button class="secondary" style="margin-bottom:8px" data-renew="${s.id}">♻️ تمدید ${label(s)}</button>`).join("");
+    document.querySelectorAll("[data-renew]").forEach(b => b.addEventListener("click", () => {
+      if (!b.disabled) checkout({tx_id: Number(b.dataset.renew)});
     }));
   }
 
   // ---------- کیف پول ----------
   async function loadWallet() {
-    document.getElementById("wallet-balance").textContent = me ? me.balance_text : "—";
+    await refreshMe();
     if (!info) info = await api("/api/payment-info");
     document.getElementById("card-number").textContent = info.card_number;
     document.getElementById("card-holder").textContent = info.card_holder;
@@ -379,11 +451,14 @@
       rejected: ["رد شد", "bad"], awaiting_delivery: ["در انتظار کانفیگ", "wait"],
       delivered: ["تحویل شد", "ok"], provisioned: ["تحویل شد", "ok"],
       failed: ["خطا در ساخت کانفیگ — در حال بررسی", "wait"],
+      cancelled: ["لغو شد", "bad"], refund_pending: ["در انتظار بازپرداخت", "wait"],
+      delivering: ["در حال ارسال", "wait"], delivery_uncertain: ["در انتظار بررسی تحویل", "wait"],
     };
     const typeMap = { charge: "شارژ", purchase: "خرید" };
     document.getElementById("transactions").innerHTML = transactions.length
       ? transactions.map(t => {
-          const [label, cls] = statusMap[t.status] || [t.status, ""];
+          const [label, cls] = t.status === "approved" && t.type === "purchase"
+            ? ["در حال پردازش", "wait"] : statusMap[t.status] || ["وضعیت نامشخص", ""];
           return `<div class="row">
             <div><div>${esc(typeMap[t.type] || t.type)} ${esc(t.title)}</div>
             <div class="muted">${esc(t.created_at)} · ${esc(t.amount_text)}</div></div>
@@ -404,7 +479,7 @@
       await api("/api/charge", { body: fd });
       document.getElementById("receipt").value = "";
       toast("✅ فیش ارسال شد و پس از تایید ادمین به کیف پول اضافه می‌شود.");
-      loadWallet();
+      loadWallet().catch(() => alertMsg("فیش ثبت شد. بروزرسانی کیف پول ناموفق بود."));
     } catch (e) { alertMsg(errText(e)); }
     finally { btn.disabled = false; }
   });
@@ -476,7 +551,7 @@
     box.querySelectorAll("[data-approve]").forEach(b => b.addEventListener("click", async () => {
       const id = b.dataset.approve;
       const amount = Number(box.querySelector(`[data-amount-for="${id}"]`).value);
-      if (!amount || amount <= 0) return alertMsg("مبلغ معتبر وارد کنید.");
+      if (!Number.isSafeInteger(amount) || amount <= 0 || amount > 1e12) return alertMsg(ERRORS.invalid_amount);
       if (!(await confirmDialog(`تایید شارژ ${amount.toLocaleString("en-US")} تومان؟`))) return;
       try { await api("/api/admin/approve", { body: { tx_id: Number(id), amount } }); toast("✅ کیف پول شارژ شد."); loadAdmin(); }
       catch (e) { alertMsg(e.message); }
@@ -504,8 +579,9 @@
   async function refreshMe() {
     me = await api("/api/me");
     document.getElementById("hello").textContent = `سلام ${me.first_name} عزیز 👋`;
-    document.getElementById("balance-line").textContent = `موجودی کیف پول: ${me.balance_text}`;
-    document.getElementById("wallet-balance").textContent = me.balance_text;
+    const available = `قابل استفاده: ${me.balance_text}` + (me.held ? ` · رزرو شده: ${me.held_text}` : "");
+    document.getElementById("balance-line").textContent = available;
+    document.getElementById("wallet-balance").textContent = available;
     if (me.is_admin) document.getElementById("admin-tab").classList.remove("hidden");
   }
 
@@ -518,9 +594,14 @@
     }
     try {
       await refreshMe();
-      const { plans } = await api("/api/plans");
-      plansCache = plans;
-      renderPlans();
+      await loadPlans();
+      try { retryCheckout.classList.toggle("hidden", !pendingOrder()); } catch (_) {}
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) {
+          const walletOpen = !document.querySelector('[data-tab="wallet"]').classList.contains("hidden");
+          (walletOpen ? loadWallet() : refreshMe()).catch(e => alertMsg(errText(e)));
+        }
+      });
       const s = await api("/api/support");
       document.getElementById("support-line").textContent = `آیدی پشتیبانی: ${s.support}`;
       document.getElementById("buy-btn").addEventListener("click", buySelected);

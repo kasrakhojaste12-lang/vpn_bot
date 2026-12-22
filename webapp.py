@@ -20,9 +20,13 @@ from aiohttp import web
 
 import config
 import database as db
+import discounts
 import instant_delivery
 import membership
+import provisioning
 import services
+from pasarguard import PasarGuardError, PasarGuardNotFound
+from service_notifications import _evaluate_service_state
 from admin_panel.routes import admin_middleware, register_admin_routes
 from config import (
     ADMIN_IDS, BOT_TOKEN,
@@ -135,11 +139,15 @@ async def index(request: web.Request):
 async def api_me(request: web.Request):
     tg_id = request["tg_id"]
     user = await db.get_user(tg_id)
+    wallet = await db.get_wallet_summary(tg_id)
     return web.json_response({
         "id": tg_id,
         "first_name": request["tg_user"].get("first_name", ""),
-        "balance": user["wallet_balance"],
-        "balance_text": format_toman(user["wallet_balance"]),
+        "balance": wallet["available"],
+        "balance_text": format_toman(wallet["available"]),
+        "held": wallet["held"],
+        "held_text": format_toman(wallet["held"]),
+        "total_balance": wallet["balance"],
         "invite_count": user["invite_count"],
         "referral_target": REFERRAL_BONUS_COUNT,
         "referral_reward": REFERRAL_BONUS_DESCRIPTION,
@@ -157,17 +165,63 @@ async def api_plans(request: web.Request):
 
 
 async def api_services(request: web.Request):
-    purchases = await db.get_user_purchases(request["tg_id"])
+    uid = request["tg_id"]
+    catalog = await db.get_all_plans()
     items = []
-    for p in purchases:
-        plan = await db.get_plan(p["plan_key"])
+    seen = set()
+    for row in await db.list_provisioned_services(uid):
+        username = row["panel_username"]
+        if row["tx_status"] != "provisioned" or username in seen:
+            continue
+        seen.add(username)
         items.append({
-            "id": p["id"],
-            "plan_key": p["plan_key"],
-            "title": plan.get("title", p["plan_key"]) if plan else p["plan_key"],
-            "amount_text": format_toman(p["amount"]),
-            "created_at": p["created_at"][:10],
+            "id": row["transaction_id"], "kind": "paid", "username": username,
+            "title": row["plan_title"] or row["plan_key"], "expires": row["expire_at"],
+            "renewable": row["plan_key"] in catalog,
         })
+    trial = await db.get_trial(uid)
+    if trial and trial["status"] == "active" and trial["delivered"]:
+        items.append({
+            "id": None, "kind": "trial", "username": trial["panel_username"],
+            "title": "🎁 تست رایگان", "expires": trial["expire_at"], "renewable": False,
+        })
+    client = None
+    if items:
+        try:
+            client = await provisioning.get_client()
+        except PasarGuardError:
+            pass
+    now = int(time.time())
+    for item in items:
+        status = "expired" if 0 < (item["expires"] or 0) <= now else "unknown"
+        if client:
+            try:
+                account = await client.get_user(item["username"])
+                snap = _evaluate_service_state(account, now)
+                status = snap["status"]
+                if status not in ("disabled", "on_hold"):
+                    if snap["is_expired"]:
+                        status = "expired"
+                    elif snap["is_exhausted"]:
+                        status = "limited"
+                item["expires"] = snap["expire"]
+            except PasarGuardNotFound:
+                status = "deleted"
+            except PasarGuardError:
+                client = None  # avoid another timeout for every service during an outage
+        item["status"] = status
+        item["status_text"] = {"deleted": "حذف شده", "unknown": "وضعیت نامشخص"}.get(
+            status, provisioning.panel_status_label(status))
+        item["expiry_text"] = provisioning.format_expiry(item["expires"])
+        if status in ("disabled", "deleted", "on_hold"):
+            item["renewable"] = False
+    for tx in await db.get_user_purchases(uid):
+        if tx["status"] == "delivered":
+            plan = await db.get_order_plan(tx) or {}
+            items.append({
+                "id": tx["id"], "kind": "manual", "title": plan.get("title") or tx["plan_key"],
+                "status": "delivered", "status_text": "تحویل دستی", "renewable": tx["plan_key"] in catalog,
+            })
     return web.json_response({"services": items})
 
 
@@ -175,12 +229,12 @@ async def api_transactions(request: web.Request):
     txs = await db.get_user_transactions(request["tg_id"])
     items = []
     for t in txs:
-        plan = await db.get_plan(t["plan_key"]) if t.get("plan_key") else None
+        plan = await db.get_order_plan(t) if t.get("plan_key") else None
         items.append({
             "id": t["id"],
             "type": t["type"],
             "status": t["status"],
-            "amount_text": format_toman(t["amount"]) if t["amount"] else "—",
+            "amount_text": format_toman(t["amount"]) if t["type"] == "purchase" or t["amount"] else "—",
             "title": plan.get("title", "") if plan else "",
             "created_at": t["created_at"][:16],
         })
@@ -193,6 +247,8 @@ def _web_purchase_payload(tx: dict, *, duplicate: bool = False) -> dict:
     return {
         "ok": True,
         "tx_id": tx_id,
+        "idempotency_key": tx["idempotency_key"],
+        "uid": tx["user_id"],
         "amount": amount,
         "amount_text": format_toman(amount),
         "status": tx.get("status"),
@@ -201,103 +257,119 @@ def _web_purchase_payload(tx: dict, *, duplicate: bool = False) -> dict:
     }
 
 
-async def api_buy(request: web.Request):
+async def _checkout_plan(uid: int, body: dict, renew: bool) -> dict:
+    key = body.get("plan_key")
+    if renew:
+        tx_id = body.get("tx_id")
+        if type(tx_id) is not int or not 0 < tx_id < 2**63 or body.get("discount_code"):
+            raise services.ServiceError("درخواست تمدید نامعتبر است.")
+        tx = await db.get_transaction(tx_id)
+        if (not tx or tx["type"] != "purchase" or tx["user_id"] != uid
+                or tx["status"] not in ("provisioned", "delivered")):
+            raise services.ServiceError("سرویس یافت نشد.")
+        key = tx["plan_key"]
+    plan = await db.get_plan(key) if isinstance(key, str) else None
+    if not plan:
+        raise services.ServiceError("پلن یافت نشد.")
+    return plan
+
+
+async def _discount_error(code: str):
+    return web.json_response({"error": await discounts.error_message(code), "code": code}, status=400)
+
+
+async def api_quote(request: web.Request):
+    """Show exact terms before payment without reserving a discount slot."""
     body = await read_json(request)
-    plan_key = str(body.get("plan_key", ""))
-    idempotency_key = None
-    raw_idem = body.get("idempotency_key")
-    if isinstance(raw_idem, str) and raw_idem.strip():
-        idempotency_key = raw_idem.strip()[:128]
-    # درخواست تکراری/هم‌زمان با همان کلید: پیش از اعتبارسنجی دوباره کد تخفیف،
-    # سفارش قبلی را برگردان تا کد تخفیف/سفارش دوباره مصرف نشود.
-    if idempotency_key:
-        existing = await db.get_transaction_by_idempotency_key(
-            request["tg_id"], idempotency_key
-        )
-        if existing:
-            return web.json_response(_web_purchase_payload(existing, duplicate=True))
+    uid = request["tg_id"]
+    try:
+        plan = await _checkout_plan(uid, body, "tx_id" in body)
+    except services.ServiceError as exc:
+        return service_error(exc)
+    amount = plan["price"]
+    code = discounts.normalize_code(str(body.get("discount_code") or ""))
+    if code:
+        if len(code) > discounts.MAX_CODE_LENGTH:
+            return await _discount_error("not_found")
+        preview = await db.preview_discount(code, uid, plan["plan_key"], int(time.time()))
+        if not preview["ok"]:
+            return await _discount_error(preview["error"])
+        amount -= amount * preview["percent"] // 100
+    return web.json_response({"expected_plan": plan, "expected_amount": amount,
+                              "amount_text": format_toman(amount)})
+
+
+def _checkout_response(tx: dict, body: dict, path: str, *, duplicate: bool = True):
+    # The same check applies to early retries, a competing checkout that won the
+    # SQLite write lock, and the fallback after a one-use code was consumed.
+    if duplicate and path in ("/api/renew", "/api/buy"):
+        code = discounts.normalize_code(str(body.get("discount_code") or ""))
+        if path == "/api/renew":
+            source = body.get("tx_id")
+            matches = type(source) is int and source == tx.get("renewal_source_id") and not code
+        else:
+            matches = (tx.get("renewal_source_id") is None and tx.get("renewal_username") is None
+                       and tx["plan_key"] == body.get("plan_key")
+                       and discounts.normalize_code(tx.get("discount_code")) == code)
+        if not matches:
+            return web.json_response({"error": "invalid_intent"}, status=409)
+    return web.json_response(_web_purchase_payload(tx, duplicate=duplicate))
+
+
+async def api_checkout(request: web.Request):
+    body = await read_json(request)
+    uid = request["tg_id"]
+    key = body.get("idempotency_key")
+    if not isinstance(key, str) or not key.strip() or len(key) > 128:
+        return web.json_response({"error": "invalid_intent"}, status=400)
+    key = key.strip()
+    # Replaying a committed order must work after a plan change or a spent coupon.
+    if request.path == "/api/abandon-order":
+        existing = await db.abandon_checkout(uid, key)
+        if not existing:
+            return web.json_response({"ok": False, "abandoned": True})
+    else:
+        existing = await db.get_transaction_by_idempotency_key(uid, key)
+    if existing:
+        return _checkout_response(existing, body, request.path)
+    if request.path == "/api/order-status":
+        return web.json_response({"ok": False})
+    renew = request.path == "/api/renew"
     discount = None
-    raw_code = str(body.get("discount_code") or "").strip()
-    if raw_code:
-        import discounts
-        plan = await db.get_plan(plan_key)
-        if not plan:
-            return service_error(services.ServiceError("پلن یافت نشد."))
-        applied = await discounts.apply_discount(request["tg_id"], raw_code, plan)
-        if not applied.get("ok"):
-            if idempotency_key:
-                existing = await db.get_transaction_by_idempotency_key(
-                    request["tg_id"], idempotency_key
-                )
-                if existing:
-                    return web.json_response(_web_purchase_payload(existing, duplicate=True))
-            msg = await discounts.error_message(applied.get("error") or "not_found")
-            return web.json_response({"error": msg, "code": applied.get("error")}, status=400)
-        discount = applied["discount"]
     try:
-        result = await services.buy_plan_detailed(
-            request.app["bot"], request["tg_id"], plan_key,
-            request["tg_user"].get("username"), discount=discount,
-            idempotency_key=idempotency_key,
-        )
-    except services.InsufficientBalance as e:
-        if discount:
-            await db.release_discount_redemption(int(discount["redemption_id"]), request["tg_id"])
+        plan = await _checkout_plan(uid, body, renew)
+        amount = body.get("expected_amount")
+        if type(amount) is not int or amount < 0 or body.get("expected_plan") != plan:
+            return web.json_response({"error": "quote_changed"}, status=409)
+        args = dict(bot=request.app["bot"], telegram_id=uid, username=request["tg_user"].get("username"),
+                    idempotency_key=key, expected_amount=amount, expected_plan=plan)
+        if renew:
+            result = await services.renew_plan_detailed(old_tx_id=body["tx_id"], **args)
+        else:
+            raw_code = str(body.get("discount_code") or "").strip()
+            if raw_code:
+                applied = await discounts.apply_discount(uid, raw_code, plan)
+                if not applied["ok"]:
+                    raise services.DiscountError(applied["error"])
+                discount = applied["discount"]
+            result = await services.buy_plan_detailed(plan_key=plan["plan_key"], discount=discount, **args)
+    except services.InsufficientBalance as exc:
         return web.json_response(
-            {"error": "insufficient_balance", "balance_text": format_toman(e.balance)}, status=402
+            {"error": "insufficient_balance", "balance_text": format_toman(exc.balance)}, status=402
         )
-    except services.DiscountError as e:
-        import discounts
-        if idempotency_key:
-            existing = await db.get_transaction_by_idempotency_key(
-                request["tg_id"], idempotency_key
-            )
-            if existing:
-                if discount:
-                    await db.release_discount_redemption(
-                        int(discount["redemption_id"]), request["tg_id"]
-                    )
-                return web.json_response(_web_purchase_payload(existing, duplicate=True))
-        msg = await discounts.error_message(e.error_code)
-        return web.json_response({"error": msg, "code": e.error_code}, status=400)
-    except services.ServiceError as e:
+    except services.DiscountError as exc:
+        existing = await db.get_transaction_by_idempotency_key(uid, key)
+        if existing:
+            return _checkout_response(existing, body, request.path)
+        return await _discount_error(exc.error_code)
+    except services.ServiceError as exc:
+        return service_error(exc)
+    finally:
+        # A committed redemption is already 'used'; only release an unused reservation.
         if discount:
-            await db.release_discount_redemption(int(discount["redemption_id"]), request["tg_id"])
-        return service_error(e)
-    tx_id = int(result["tx_id"])
-    tx = await db.get_transaction(tx_id) or {}
-    if result.get("duplicate") and discount:
-        # رزرو اضافیِ همین درخواست تکراری آزاد می‌شود؛ رزرو سفارش اصلی status=used است.
-        await db.release_discount_redemption(int(discount["redemption_id"]), request["tg_id"])
-    return web.json_response(_web_purchase_payload(tx, duplicate=bool(result.get("duplicate"))))
-
-
-async def api_renew(request: web.Request):
-    body = await read_json(request)
-    idempotency_key = None
-    raw_idem = body.get("idempotency_key")
-    if isinstance(raw_idem, str) and raw_idem.strip():
-        idempotency_key = raw_idem.strip()[:128]
-    try:
-        result = await services.renew_plan_detailed(
-            request.app["bot"], request["tg_id"], int(body.get("tx_id", 0)),
-            request["tg_user"].get("username"), idempotency_key=idempotency_key,
-        )
-    except services.InsufficientBalance as e:
-        return web.json_response(
-            {"error": "insufficient_balance", "balance_text": format_toman(e.balance)}, status=402
-        )
-    except services.ServiceError as e:
-        return service_error(e)
-    tx_id = int(result["tx_id"])
-    tx = await db.get_transaction(tx_id) or {}
-    return web.json_response({
-        "ok": True,
-        "tx_id": tx_id,
-        "status": tx.get("status"),
-        "instant": str(tx.get("approval_mode") or "") == "instant",
-        "duplicate": bool(result.get("duplicate")),
-    })
+            await db.release_discount_redemption(discount["redemption_id"], uid)
+    tx = await db.get_transaction(result["tx_id"])
+    return _checkout_response(tx, body, request.path, duplicate=result["duplicate"])
 
 
 async def api_payment_info(request: web.Request):
@@ -325,10 +397,13 @@ async def api_charge(request: web.Request):
     if not data:
         return web.json_response({"error": "receipt_missing"}, status=400)
 
-    tx_id = await services.create_charge_request(
-        request.app["bot"], request["tg_id"], bytes(data),
-        request["tg_user"].get("username"),
-    )
+    try:
+        tx_id = await services.create_charge_request(
+            request.app["bot"], request["tg_id"], bytes(data),
+            request["tg_user"].get("username"),
+        )
+    except services.ServiceError as exc:
+        return service_error(exc, 503)
     return web.json_response({"ok": True, "tx_id": tx_id})
 
 
@@ -367,7 +442,7 @@ async def api_admin_pending(request: web.Request):
             "has_receipt": bool(c["receipt_photo_id"]),
         })
     for p in purchases:
-        plan = await db.get_plan(p["plan_key"]) if p.get("plan_key") else None
+        plan = await db.get_order_plan(p)
         items.append({
             "id": p["id"], "kind": "purchase", "user_id": p["user_id"],
             "title": plan.get("title", p["plan_key"]) if plan else (p["plan_key"] or ""),
@@ -395,10 +470,13 @@ async def api_admin_approve(request: web.Request):
     require_admin(request)
     body = await read_json(request)
     try:
-        amount = int(body.get("amount", 0))
-        new_balance = await services.approve_charge(
-            request.app["bot"], int(body.get("tx_id", 0)), amount
-        )
+        amount = body.get("amount")
+        tx_id = body.get("tx_id")
+        if type(amount) is not int or not 0 < amount <= 10**12:
+            raise ValueError
+        if type(tx_id) is not int or not 0 < tx_id < 2**63:
+            return web.json_response({"error": "invalid_transaction"}, status=400)
+        new_balance = await services.approve_charge(request.app["bot"], tx_id, amount)
     except (TypeError, ValueError):
         return web.json_response({"error": "invalid_amount"}, status=400)
     except services.ServiceError as e:
@@ -455,8 +533,11 @@ def create_app(bot: Bot) -> web.Application:
     app.router.add_get("/api/plans", api_plans)
     app.router.add_get("/api/services", api_services)
     app.router.add_get("/api/transactions", api_transactions)
-    app.router.add_post("/api/buy", api_buy)
-    app.router.add_post("/api/renew", api_renew)
+    app.router.add_post("/api/quote", api_quote)
+    app.router.add_post("/api/order-status", api_checkout)
+    app.router.add_post("/api/abandon-order", api_checkout)
+    app.router.add_post("/api/buy", api_checkout)
+    app.router.add_post("/api/renew", api_checkout)
     app.router.add_get("/api/payment-info", api_payment_info)
     app.router.add_post("/api/charge", api_charge)
     app.router.add_get("/api/referral", api_referral)

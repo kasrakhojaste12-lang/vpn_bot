@@ -21,7 +21,7 @@ system user, Python virtualenv, `.env`, SQLite DB, logs/backups and systemd unit
 | Bot name | `bot1-store` |
 | Code | `/opt/bots/bot1-store/app` (git clone of `vpn_bot`) |
 | Virtualenv | `/opt/bots/bot1-store/venv` |
-| Config | `/opt/bots/bot1-store/app/config.py` (copied from `config.example.py`, no secrets) |
+| Config | `/opt/bots/bot1-store/app/config.py` (versioned environment loader, no secrets) |
 | Secrets | `/opt/bots/bot1-store/.env` (mode `600`, owner `bot1-store`; also symlinked as `app/.env`) |
 | Database | `/opt/bots/bot1-store/data/vpnbot.db` |
 | Backups | `/opt/bots/bot1-store/backups` (mode `700`, archives `600`) |
@@ -98,9 +98,12 @@ sudo bot1-store-ctl rollback <sha>  # rollback to a specific commit
 ```
 
 Update workflow: commit/push changes to the repo, then on the server run
-`sudo bot1-store-ctl update`. Tracked local changes block the update; `config.py` and
-`.env` are ignored and preserved. Update takes a pre-update backup and stores the old
-commit in `/opt/bots/bot1-store/.rollback_commit`.
+`sudo bot1-store-ctl update`. Tracked local changes block the update. Credentials belong
+in `.env`, outside version control. **Before upgrading from a release with a local,
+ignored `config.py`**, back up that file outside `app/`, migrate any local values to
+`.env` and check for custom code. The new tracked loader replaces the ignored file.
+Verify your database backup before upgrading; rolling back code does not roll back data.
+The old commit is recorded in `/opt/bots/bot1-store/.rollback_commit`.
 
 Logs are in journald (`journalctl -u vpnbot-bot1-store -f`); journald handles rotation.
 Backups are created by `bot1-store-backup.timer` daily at 03:30 Asia/Tehran and rotated
@@ -157,7 +160,7 @@ server block.
 
 ## 6. Security notes
 
-- Never commit `.env`, `config.py`, or databases. Never paste tokens/passwords in chat.
+- Never commit `.env`, credentials or databases. Do not put secret values in `config.py`.
 - `.env` is owned by the bot's system user with mode `600`; backup archives are `600`
   inside a `700` directory.
 - SSH is key-only; root key login remains enabled as `prohibit-password` for recovery.

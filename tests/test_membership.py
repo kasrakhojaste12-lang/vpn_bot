@@ -467,6 +467,12 @@ class MembershipBotTests(MembershipBotTestBase):
         # fallback allowed جزو «تأییدشده‌ها» شمرده نمی‌شود
         self.assertEqual(int((await db.get_user(uid))["membership_verified"]), 0)
 
+        # Access by fallback is not the same thing as successful verification.
+        mark = self.mark()
+        await self.feed_callback(membership.MEMBERSHIP_CALLBACK, uid, first_name="Nima")
+        self.assertIn("خوش آمدید", self.method_payload_since(mark, "EditMessageText")[0]["text"])
+        self.assertNotIn(await membership.success_text("Nima"), self.texts_since(mark))
+
         # کاربر دوم هم خطا می‌گیرد اما اعلان ادمین rate-limited است (فقط یک بار)
         uid2 = 5405
         self.session.member_errors[("@test_channel", uid2)] = RuntimeError(
@@ -597,7 +603,7 @@ class MembershipBotTests(MembershipBotTestBase):
         await self.feed_callback("plan:vol_30", uid, first_name="Sara")
         self.assertGreater(len(self.method_payload_since(mark, "EditMessageText")), 0)
         mark = self.mark()
-        await self.feed_callback("confirm_buy:vol_30", uid, first_name="Sara")
+        await self.feed_callback(self.confirmation_button(), uid, first_name="Sara")
         texts = self.texts_since(mark)
         self.assertTrue(any("خرید شما با موفقیت ثبت شد" in t for t in texts), texts)
         txs = await db.get_user_transactions(uid)

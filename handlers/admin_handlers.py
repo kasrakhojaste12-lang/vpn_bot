@@ -10,6 +10,7 @@
 import html
 import logging
 import re
+import uuid
 
 from aiogram import Router, F, Bot
 from aiogram.filters import Command
@@ -23,6 +24,8 @@ import database as db
 import auto_approval
 import menu_service
 from filters import IsAdmin
+from handlers.admin_input import bind_prompt, matches_prompt
+from handlers.user_handlers import notify_pending_rewards
 from callback_data import (
     AdminWalletActionCallback,
     BroadcastAudienceCallback,
@@ -77,9 +80,10 @@ async def _audience_markup():
 # ===================== ورود به پنل ادمین =====================
 
 @router.message(Command("admin"))
-async def cmd_admin_panel(message: Message, state: FSMContext):
+async def cmd_admin_panel(message: Message, state: FSMContext, bot: Bot):
     await state.clear()
     await message.answer("🛠 پنل مدیریت ربات", reply_markup=await _admin_panel_markup())
+    await notify_pending_rewards(bot)
 
 
 @router.callback_query(F.data == "admin_panel_back")
@@ -187,6 +191,9 @@ def _detect_parse_mode(text: str) -> str | None:
 
 @router.message(BroadcastStates.waiting_content)
 async def process_broadcast_content(message: Message, state: FSMContext, bot: Bot):
+    if (message.text or message.caption or "").strip().startswith("/"):
+        await message.answer("دستور به‌عنوان متن پیام همگانی پذیرفته نمی‌شود. برای انصراف /cancel را بزنید.")
+        return
     data = await state.get_data()
     audience = data.get("audience")
     if audience not in broadcast.VALID_AUDIENCES:
@@ -270,18 +277,20 @@ async def process_broadcast_content(message: Message, state: FSMContext, bot: Bo
     confirm_text = await menu_service.text(
         "broadcast_confirm_prompt_text", count=str(count)
     )
+    preview = uuid.uuid4().hex
     builder = InlineKeyboardBuilder()
     builder.button(
         text=str(await menu_service.get_template("broadcast_btn_confirm")),
-        callback_data=BroadcastConfirmCallback(action="send").pack(),
+        callback_data=BroadcastConfirmCallback(action="send", preview=preview).pack(),
     )
     builder.button(
         text=str(await menu_service.get_template("broadcast_btn_cancel")),
-        callback_data=BroadcastConfirmCallback(action="cancel").pack(),
+        callback_data=BroadcastConfirmCallback(action="cancel", preview=preview).pack(),
     )
     builder.adjust(2)
-    await message.answer(confirm_text, reply_markup=builder.as_markup())
+    sent = await message.answer(confirm_text, reply_markup=builder.as_markup())
     await state.update_data(
+        preview=preview, preview_message_id=getattr(sent, "message_id", None),
         content_type=normalized["content_type"],
         text=normalized["text"],
         photo_id=normalized["photo_id"],
@@ -294,6 +303,13 @@ async def process_broadcast_content(message: Message, state: FSMContext, bot: Bo
 @router.callback_query(BroadcastConfirmCallback.filter())
 async def cb_broadcast_confirm(callback: CallbackQuery, callback_data: BroadcastConfirmCallback,
                                state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    if (await state.get_state() != BroadcastStates.waiting_confirm.state
+            or data.get("preview") != callback_data.preview
+            or (data.get("preview_message_id") and
+                data["preview_message_id"] != getattr(callback.message, "message_id", None))):
+        await callback.answer("این پیش‌نمایش دیگر معتبر نیست.", show_alert=True)
+        return
     action = callback_data.action
     if action == "cancel":
         await state.clear()
@@ -305,7 +321,6 @@ async def cb_broadcast_confirm(callback: CallbackQuery, callback_data: Broadcast
         await callback.answer()
         return
 
-    data = await state.get_data()
     if not data.get("audience") or data.get("content_type") not in ("text", "photo"):
         await state.clear()
         await callback.answer(str(await menu_service.get_template("error_option_not_found")), show_alert=True)
@@ -356,14 +371,15 @@ async def cb_wallet_manage_start(callback: CallbackQuery):
 
 @router.callback_query(AdminWalletActionCallback.filter())
 async def cb_wallet_manage_action(callback: CallbackQuery, callback_data: AdminWalletActionCallback, state: FSMContext):
-    await state.update_data(action=callback_data.action)
-    await state.set_state(AdminWalletManageStates.waiting_user_id)
-    await callback.message.answer("👤 آیدی عددی (Telegram ID) کاربر را وارد کنید:")
+    sent = await callback.message.answer("👤 آیدی عددی (Telegram ID) کاربر را وارد کنید:")
+    await bind_prompt(state, AdminWalletManageStates.waiting_user_id, sent, action=callback_data.action)
     await callback.answer()
 
 
 @router.message(AdminWalletManageStates.waiting_user_id, F.text.regexp(r"^\d+$"))
 async def process_wallet_manage_user_id(message: Message, state: FSMContext):
+    if not await matches_prompt(message, await state.get_data()):
+        return
     user_id = int(message.text)
     user = await db.get_user(user_id)
     if not user:
@@ -371,9 +387,9 @@ async def process_wallet_manage_user_id(message: Message, state: FSMContext):
         await state.clear()
         return
 
-    await state.update_data(target_user_id=user_id)
+    sent = await message.answer(f"💵 مبلغ (تومان) برای کاربر {user_id} را وارد کنید:")
+    await state.update_data(target_user_id=user_id, prompt_id=getattr(sent, "message_id", None), reply_required=False)
     await state.set_state(AdminWalletManageStates.waiting_amount)
-    await message.answer("💵 مبلغ (تومان) را وارد کنید:")
 
 
 @router.message(AdminWalletManageStates.waiting_user_id)
@@ -384,6 +400,8 @@ async def process_wallet_manage_user_id_invalid(message: Message):
 @router.message(AdminWalletManageStates.waiting_amount, F.text.regexp(r"^\d+$"))
 async def process_wallet_manage_amount(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
+    if not await matches_prompt(message, data):
+        return
     action = data.get("action")
     target_user_id = data.get("target_user_id")
     amount = int(message.text)
@@ -434,13 +452,15 @@ async def process_wallet_manage_amount_invalid(message: Message):
 
 @router.callback_query(F.data == "admin_ban")
 async def cb_ban_start(callback: CallbackQuery, state: FSMContext):
-    await state.set_state(AdminBanStates.waiting_user_id_ban)
-    await callback.message.answer("🚫 آیدی عددی کاربری که می‌خواهید بن کنید را وارد کنید:")
+    sent = await callback.message.answer("🚫 آیدی عددی کاربری که می‌خواهید بن کنید را وارد کنید:")
+    await bind_prompt(state, AdminBanStates.waiting_user_id_ban, sent)
     await callback.answer()
 
 
 @router.message(AdminBanStates.waiting_user_id_ban, F.text.regexp(r"^\d+$"))
 async def process_ban_user_id(message: Message, state: FSMContext, bot: Bot):
+    if not await matches_prompt(message, await state.get_data()):
+        return
     user_id = int(message.text)
     user = await db.get_user(user_id)
     if not user:
@@ -462,13 +482,15 @@ async def process_ban_user_id_invalid(message: Message):
 
 @router.callback_query(F.data == "admin_unban")
 async def cb_unban_start(callback: CallbackQuery, state: FSMContext):
-    await state.set_state(AdminBanStates.waiting_user_id_unban)
-    await callback.message.answer("✅ آیدی عددی کاربری که می‌خواهید آنبن کنید را وارد کنید:")
+    sent = await callback.message.answer("✅ آیدی عددی کاربری که می‌خواهید آنبن کنید را وارد کنید:")
+    await bind_prompt(state, AdminBanStates.waiting_user_id_unban, sent)
     await callback.answer()
 
 
 @router.message(AdminBanStates.waiting_user_id_unban, F.text.regexp(r"^\d+$"))
 async def process_unban_user_id(message: Message, state: FSMContext, bot: Bot):
+    if not await matches_prompt(message, await state.get_data()):
+        return
     user_id = int(message.text)
     user = await db.get_user(user_id)
     if not user:

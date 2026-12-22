@@ -2,9 +2,9 @@
 """
 تست مرورگر واقعی پنل مدیریت (اختیاری، نیازمند Google Chrome یا Microsoft Edge)
 
-این اسکریپت سرور پنل را روی یک کپی موقت از دیتابیس بالا می‌آورد و رابط کاربری را
+این اسکریپت سرور پنل را روی یک دیتابیس موقت با داده‌های آزمایشی بالا می‌آورد و رابط کاربری را
 در حالت headless با Chrome DevTools Protocol اجرا و سناریوی کامل را انجام می‌دهد:
-راه‌اندازی اولیه → داشبورد → بررسی فونت وزیرمتن → ناوبری تعاملی پیش‌نمایش →
+راه‌اندازی اولیه → داشبورد → بررسی فونت استعداد → ناوبری تعاملی پیش‌نمایش →
 افزودن زیردکمه و زیرِ زیردکمه برای «خرید سرویس» → تغییر نام/رنگ زیرمنوی موجود →
 جابه‌جایی ترتیب → حذف با تایید → بررسی درخت در موبایل → متن‌ها → پلن‌ها → کاربران و سفارش‌ها.
 
@@ -44,6 +44,9 @@ CHROME_CANDIDATES = [
 
 
 def find_chrome() -> str | None:
+    for name in ('google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'microsoft-edge'):
+        if path := shutil.which(name):
+            return path
     for path in CHROME_CANDIDATES:
         if os.path.isfile(path):
             return path
@@ -266,19 +269,18 @@ async def run():
     tmpdir = tempfile.mkdtemp(prefix="vpn_panel_e2e_")
     shots = Path(tmpdir) / "shots"
     shots.mkdir()
-    db_path = os.path.join(tmpdir, "vpnbot.db")
-    src_db = ROOT / "data" / "vpnbot.db"
-    if src_db.is_file():
-        shutil.copy(src_db, db_path)
-    db.DB_NAME = db_path
+    db.DB_NAME = os.path.join(tmpdir, "vpnbot.db")
+    config.ADMIN_PANEL_ENABLED = True
+    config.ADMIN_IDS = []
+    config.BROADCAST_MESSAGES_PER_SECOND = 20
     config.ADMIN_PANEL_USERNAME = ""
     config.ADMIN_PANEL_PASSWORD = ""
     config.ADMIN_PANEL_PASSWORD_HASH = ""
     config.ADMIN_SETUP_TOKEN = ""
     config.WEBAPP_URL = ""
     # پنل واقعی در تست مرورگر استفاده نمی‌شود؛ یک Mock محلی در ادامه بالا می‌آید
-    config.PANEL_URL = ""
-    config.PANEL_USERNAME = ""
+    config.PANEL_URL = "http://127.0.0.1:1"
+    config.PANEL_USERNAME = "inherited-test"
     config.PANEL_PASSWORD = ""
     config.PANEL_API_KEY = ""
     config.PANEL_AUTH_MODE = "auto"
@@ -288,7 +290,16 @@ async def run():
     admin_routes._failed_logins.clear()
 
     await db.init_db()
+    for uid in (901, 902, 903):
+        await db.get_or_create_user(uid, f'fixture{uid}', 'Fixture')
+        await db.create_transaction(uid, 0, 'charge', 'rejected')
+    for uid in range(5000, 5051):
+        await db.claim_trial_slot(uid, 1024 ** 3, 5, 2)
 
+    extension = await db.create_transaction(901, 90000, 'purchase', 'failed', plan_key='vol_30')
+    await db.get_or_create_service_record(extension, 901, 'tg901_existing')
+    await db.update_service_record(extension, action='extend', status='failed', applied=1)
+    refund_pending = await db.create_transaction(902, 90000, 'purchase', 'refund_pending', plan_key='vol_30')
     # یک سفارش خرید در انتظار تایید برای تست دکمه «تایید و ساخت کانفیگ» در مرورگر
     e2e_user_id = 424242
     await db.get_or_create_user(e2e_user_id, "e2euser", "E2E User")
@@ -330,11 +341,11 @@ async def run():
     port = site._server.sockets[0].getsockname()[1]
     base = f"http://127.0.0.1:{port}"
 
-    debug_port = 9333
     profile = os.path.join(tmpdir, "chrome-profile")
+    port_file = Path(profile) / 'DevToolsActivePort'
     proc = subprocess.Popen(
         [chrome, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
-         f"--remote-debugging-port={debug_port}", f"--user-data-dir={profile}", "--window-size=1360,950", "about:blank"],
+         "--remote-debugging-port=0", f"--user-data-dir={profile}", "--window-size=1360,950", "about:blank"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
 
@@ -344,6 +355,7 @@ async def run():
             ws_url = None
             for _ in range(80):
                 try:
+                    debug_port = int(port_file.read_text().splitlines()[0])
                     async with http.get(f"http://127.0.0.1:{debug_port}/json/list") as r:
                         targets = await r.json()
                     page_target = next((t for t in targets if t.get("type") == "page"), None)
@@ -419,7 +431,23 @@ async def run():
             stats_cards = await cdp.evaluate("document.querySelectorAll('.stat').length")
             audit = await cdp.evaluate("__themeAudit('dark')")
             print("✓ ورود و داشبورد; stat cards:", stats_cards, "; پوسته تیره:", audit["theme"], audit["mode"])
+            assert stats_cards == 9, stats_cards
+            await cdp.wait_for("document.querySelectorAll('.ledger tbody tr').length === 6")
             await cdp.screenshot(shots / "02_dashboard.png")
+            await cdp.evaluate("document.querySelector('.segments [data-kind=charge]').click()")
+            await cdp.wait_for("document.querySelectorAll('.ledger tbody tr').length === 3")
+            await cdp.evaluate("document.querySelector('.queue-row.blue').click()")
+            await cdp.wait_for("document.querySelectorAll('.transaction-scroll tbody tr').length === 2")
+            assert await cdp.evaluate("document.querySelector('.toolbar select:last-child').value === 'awaiting_delivery'")
+            await cdp.evaluate("document.querySelector('.tab[data-tab=overview]').click()")
+            await cdp.wait_for("!!document.querySelector('.ledger tbody tr')")
+            await cdp.evaluate("document.querySelector('.see-all').click()")
+            await cdp.wait_for("document.querySelectorAll('.transaction-scroll tbody tr').length === 7")
+            await cdp.evaluate("document.querySelector('.tab[data-tab=overview]').click()")
+            await cdp.wait_for("!!document.querySelector('.stats-grid')")
+            await cdp.evaluate("document.querySelector('#nav-toggle').click()")
+            assert await cdp.evaluate("document.querySelector('.workspace').classList.contains('condensed')")
+            await cdp.evaluate("document.querySelector('#nav-toggle').click()")
 
             # ---------- 2) Menu tab: font + full tree + interactive preview ----------
             await cdp.evaluate("document.querySelector('.tab[data-tab=menu]').click()")
@@ -430,22 +458,22 @@ async def run():
             await cdp.evaluate("__themeAudit('dark')")
             print("✓ منوی پیش‌فرض: 16 گزینه در درخت (شامل زیرمنوها)، 8 دکمه در پیش‌نمایش اصلی")
 
-            # فونت وزیرمتن (self-hosted)
+            # فونت استعداد (self-hosted)
             font_info = await cdp.evaluate("""(async () => {
               await document.fonts.ready;
               return {
                 family: getComputedStyle(document.body).fontFamily,
                 inputFamily: getComputedStyle(document.querySelector('.topbar button') || document.body).fontFamily,
-                faces: [...document.fonts].filter(f => f.family.includes('Vazirmatn')).map(f => f.weight + ':' + f.status),
-                check: document.fonts.check('16px Vazirmatn'),
+                faces: [...document.fonts].filter(f => f.family.includes('Estedad')).map(f => f.weight + ':' + f.status),
+                check: document.fonts.check('16px Estedad'),
               };
             })()""", await_promise=True)
             print("  فونت:", json.dumps(font_info, ensure_ascii=False))
-            assert "Vazirmatn" in font_info["family"], font_info
-            assert "Vazirmatn" in font_info["inputFamily"], font_info
+            assert "Estedad" in font_info["family"], font_info
+            assert "Estedad" in font_info["inputFamily"], font_info
             assert font_info["check"], font_info
             assert any(s.endswith(":loaded") for s in font_info["faces"]), font_info
-            print("✓ فونت Vazirmatn بارگذاری شد (self-hosted woff2)")
+            print("✓ فونت Estedad بارگذاری شد (self-hosted woff2)")
 
             # ناوبری تعاملی پیش‌نمایش: منوی اصلی → خرید → حجمی → پلن → صفحه تأیید → انصراف → بازگشت
             await cdp.evaluate("__previewClick('🛒 خرید سرویس')")
@@ -456,12 +484,12 @@ async def run():
             await cdp.evaluate("__previewClick('حجمی')")
             await cdp.wait_for("document.querySelector('#preview-chat .bubble').textContent.includes('دسته‌بندی: حجمی')")
             vol_preview = await cdp.evaluate("__previewTexts()")
-            assert len(vol_preview) == 5 and "۳۰ گیگابایت" in vol_preview[0] and vol_preview[-1] == "🔙 بازگشت", vol_preview
+            assert len(vol_preview) == 5 and '۳۰ گیگابایت - 30 روزه - 90٬000 تومان' == vol_preview[0] and vol_preview[-1] == "🔙 بازگشت", vol_preview
             await cdp.screenshot(shots / "03_preview_plan_list.png")
             await cdp.evaluate("__previewClick('۳۰ گیگابایت')")
             await cdp.wait_for("document.querySelector('#preview-chat .bubble').textContent.includes('پلن انتخابی: ۳۰ گیگابایت')")
             confirm_preview = await cdp.evaluate("__previewTexts()")
-            assert confirm_preview == ["✅ تایید و پرداخت از کیف پول", "🔙 انصراف"], confirm_preview
+            assert confirm_preview == ["✅ تایید و پرداخت از کیف پول", "🔙 انصراف", "🏷 کد تخفیف"], confirm_preview
             assert "صفحه تأیید خرید" in await cdp.evaluate("document.querySelector('#preview-path').textContent")
             await cdp.screenshot(shots / "03b_preview_confirm.png")
             # انصراف (goto) → برگشت به زیرمنوی خرید
@@ -533,6 +561,14 @@ async def run():
             await cdp.wait_for("document.querySelector('#preview-path').textContent.trim() === 'منوی اصلی › 🛒 خرید سرویس'")
             sub_b_id = await cdp.evaluate("__menuRow('📚 راهنمای ویژه').dataset.id")
             print("✓ افزودن زیرِ زیردکمه (شناسه %s) و ناوبری تعاملی سطح ۳ در پیش‌نمایش" % sub_b_id)
+
+            # Moving a draft must show it under its new parent only.
+            await cdp.evaluate("__menuRow('📚 راهنمای ویژه').click()")
+            await cdp.evaluate("__setValue('#f-parent', '%s')" % buy_id)
+            assert '📚 راهنمای ویژه' in await cdp.evaluate('__previewTexts()')
+            await cdp.evaluate("__previewClick('🔥 پیشنهاد امروز')")
+            assert '📚 راهنمای ویژه' not in await cdp.evaluate('__previewTexts()')
+            await cdp.evaluate("__clickText('#menu-editor button', 'انصراف')")
 
             # 2-ج) تغییر نام، رنگ و متن زیرگزینه موجود «حجمی»
             await cdp.evaluate("(() => { const r = __menuRow('حجمی', '%s'); if (!r) throw new Error('volume row'); r.click(); return true; })()" % buy_id)
@@ -645,7 +681,7 @@ async def run():
             await cdp.evaluate("document.querySelector('.tab[data-tab=plans]').click()")
             await cdp.wait_for("document.querySelectorAll('.plan-card').length >= 6")
             plans_before = await cdp.evaluate("document.querySelectorAll('.plan-card').length")
-            await cdp.evaluate("__clickText('button', '＋ افزودن پلن')")
+            await cdp.evaluate("__clickText('button', 'افزودن پلن')")
             await cdp.wait_for("!!document.querySelector('.modal-overlay')")
             await cdp.evaluate("""(() => {
               const modal = document.querySelector('.modal');
@@ -697,6 +733,31 @@ async def run():
             await cdp.evaluate("document.querySelector('.tab[data-tab=broadcast]').click()")
             await cdp.wait_for("!!document.querySelector('#bc-text') && !!document.querySelector('#bc-preview-btn')")
             await cdp.evaluate(SET_VALUE_JS)
+            # A replaced upload finishing last must not overwrite the current image.
+            upload_check = await cdp.evaluate("""(async () => {
+              const realFetch = window.fetch, pending = [];
+              const photo = document.querySelector('#bc-photo'), preview = document.querySelector('#bc-preview-btn');
+              const pick = (name) => {
+                const transfer = new DataTransfer();
+                transfer.items.add(new File([Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2P4////fwAJ+wP9QW9eWQAAAABJRU5ErkJggg=='), x => x.charCodeAt(0))], name, {type: 'image/png'}));
+                photo.files = transfer.files; photo.dispatchEvent(new Event('change'));
+              };
+              const complete = async (index) => {
+                pending[index](new Response(JSON.stringify({ photo_file_id: 'pic' + index })));
+                await new Promise(resolve => setTimeout(resolve, 10));
+              };
+              try {
+                window.fetch = (url, opts) => url.endsWith('/broadcasts/photo')
+                  ? new Promise(resolve => pending.push(resolve)) : realFetch(url, opts);
+                pick('old.png'); pick('current.png');
+                const blocked = preview.disabled;
+                await complete(1); await complete(0);
+                const current = document.querySelector('#content').textContent.includes('current.png');
+                __clickText('#content button', 'حذف تصویر');
+                return [blocked, current, !preview.disabled];
+              } finally { window.fetch = realFetch; }
+            })()""", await_promise=True)
+            assert upload_check == [True, True, True], upload_check
             await cdp.evaluate("__setValue('#bc-audience', 'all')")
             await cdp.evaluate("__setValue('#bc-format', 'HTML')")
             await cdp.evaluate("__setValue('#bc-text', 'پیام آزمایشی مرورگر <b>تست</b>')")
@@ -722,7 +783,33 @@ async def run():
             await cdp.evaluate(SET_VALUE_JS)
             settings_text = await cdp.evaluate("document.querySelector('#content').textContent")
             assert "تست رایگان" in settings_text and "PasarGuard" in settings_text, settings_text[:500]
+            # At this width only the longer approval label wraps to a second line.
+            await cdp.send("Emulation.setDeviceMetricsOverride", {"width": 1660, "height": 950, "deviceScaleFactor": 1, "mobile": False})
+            layout = await cdp.evaluate("""(() => {
+              const rect = el => el.getBoundingClientRect();
+              const cards = ['notifications', 'service-notify', 'instant-delivery', 'auto-approve', 'trial']
+                .map(key => document.getElementById('set-save-' + key).closest('.card'));
+              const approval = rect(cards[3]);
+              const across = cards.map(rect).filter(r => r.right <= approval.left || r.left >= approval.right);
+              const covered = across.reduce((sum, r) => sum + Math.max(0,
+                Math.min(approval.bottom, r.bottom) - Math.max(approval.top, r.top)), 0);
+              const fields = ids => ids.map(id => rect(document.getElementById('set-' + id)).bottom);
+              return {
+                coverage: covered / approval.height,
+                spaceBelow: cards.map(c => rect(c).bottom - rect(c.querySelector('button[id^="set-save-"]')).bottom),
+                rows: [fields(['auto-approve-max-amount', 'auto-approve-daily-limit']),
+                       fields(['sn-low-pct', 'sn-critical-pct']), fields(['sn-expiry-days', 'sn-critical-days']),
+                       fields(['trial-data-gb', 'trial-duration-hours', 'trial-connection-limit'])]
+              };
+            })()""")
+            assert layout['coverage'] > 0.9 and max(layout['spaceBelow']) <= 32, layout
+            assert all(max(row) - min(row) <= 1 for row in layout['rows']), layout
+            await cdp.send("Emulation.setDeviceMetricsOverride", {"width": 1360, "height": 950, "deviceScaleFactor": 1, "mobile": False})
             await cdp.evaluate("__setValue('#set-trial-data-gb', '2')")
+            await cdp.wait_for("document.querySelectorAll('#trial-list tbody tr').length === 50")
+            await cdp.evaluate("document.querySelector('#trial-list .pager button:last-child').click()")
+            await cdp.wait_for("document.querySelectorAll('#trial-list tbody tr').length === 1")
+            assert await cdp.evaluate("document.querySelector('#set-trial-data-gb').value") == '2'
             await cdp.evaluate("__setValue('#set-trial-duration-hours', '10')")
             await cdp.evaluate("__setValue('#set-trial-connection-limit', '3')")
             await cdp.evaluate("document.querySelector('#set-save-trial').click()")
@@ -750,7 +837,7 @@ async def run():
             assert saved_auto["enabled"] is False and saved_auto["scope"] == "wallet_receipt" \
                 and saved_auto["max_amount"] == 120000 and saved_auto["daily_limit_per_user"] == 2, saved_auto
             await cdp.evaluate("document.querySelector('#set-auto-approve-enabled').click()")
-            assert "🟢 روشن" in await cdp.evaluate("document.querySelector('#set-auto-approve-status').textContent")
+            assert await cdp.evaluate("document.querySelector('#set-auto-approve-status.green').textContent === 'روشن'")
             await cdp.evaluate("document.querySelector('#set-auto-approve-enabled').click()")
             await cdp.evaluate("__setValue('#set-auto-approve-scope', 'wallet')")
             await cdp.evaluate("__setValue('#set-auto-approve-max-amount', '0')")
@@ -775,7 +862,7 @@ async def run():
             assert await cdp.evaluate("document.querySelector('#set-membership-allow-on-error').checked") is True
             assert "کاربران تأییدشده: ۰" in await cdp.evaluate("document.querySelector('#set-membership-verified-count').textContent")
             await cdp.evaluate("document.querySelector('#set-membership-enabled').click()")
-            assert "🟢 روشن" in await cdp.evaluate("document.querySelector('#set-membership-status').textContent")
+            assert await cdp.evaluate("document.querySelector('#set-membership-status.green').textContent === 'روشن'")
             # فعال‌سازی بدون کانال → خطای اعتبارسنجی در کارت
             await cdp.evaluate("document.querySelector('#set-save-membership').click()")
             await cdp.wait_for("!document.querySelector('#set-membership-error').classList.contains('hidden') && document.querySelector('#set-membership-error').textContent.includes('حداقل یک کانال')")
@@ -831,6 +918,13 @@ async def run():
             await cdp.evaluate("document.querySelector('.tab[data-tab=panel]').click()")
             await cdp.wait_for("!!document.querySelector('#panel-url') && !!document.querySelector('#panel-test')")
             await cdp.evaluate(SET_VALUE_JS)
+            # Changing just the group must not freeze unrelated environment settings.
+            await cdp.evaluate("__setValue('#panel-group-ids', '2')")
+            await cdp.evaluate("document.querySelector('#panel-save').click()")
+            await cdp.wait_for("document.querySelector('#toast').textContent.includes('تنظیمات پنل ذخیره شد') && !document.querySelector('#panel-save').disabled")
+            saved_panel = await db.get_panel_settings_row()
+            assert saved_panel['group_ids'] == '2'
+            assert all(saved_panel[key] is None for key in ('username', 'url', 'auth_mode'))
             await cdp.evaluate("__setValue('#panel-url', %s)" % json.dumps(mock_panel.url))
             await cdp.evaluate("__setValue('#panel-auth-mode', 'api_key')")
             await cdp.evaluate("__setValue('#panel-api-key', %s)" % json.dumps(mock_panel.state.api_key))
@@ -841,6 +935,8 @@ async def run():
             assert await cdp.evaluate("document.querySelector('#panel-group-ids').value") == "1"
             assert await cdp.evaluate("document.querySelector('#panel-api-key').value") == ""
 
+            saved_panel = await db.get_panel_settings_row()
+            assert saved_panel['username'] is None and saved_panel['group_ids'] == '1'
             await cdp.evaluate("document.querySelector('#panel-fetch-groups').click()")
             await cdp.wait_for("document.querySelectorAll('#panel-groups-list input[type=checkbox]').length === 3")
             groups_text = await cdp.evaluate("document.querySelector('#panel-groups-list').textContent")
@@ -858,6 +954,10 @@ async def run():
             await cdp.evaluate("document.querySelector('.tab[data-tab=orders]').click()")
             await cdp.wait_for("document.querySelectorAll('.tbl tbody tr').length >= 5")
             orders_rows = await cdp.evaluate("document.querySelectorAll('.tbl tbody tr').length")
+            actions = await cdp.evaluate("""Object.fromEntries([...document.querySelectorAll('.tbl tbody tr')].map(row =>
+              [row.cells[0].textContent.trim(), [...row.querySelectorAll('button')].map(b => b.textContent)]))""")
+            assert actions[f'#{extension}'] == ['تلاش مجدد'], actions
+            assert actions[f'#{refund_pending}'] == ['تلاش مجدد بازپرداخت'], actions
             headers_text = await cdp.evaluate("document.querySelector('.tbl thead').textContent")
             assert "ساخت کانفیگ (پنل)" in headers_text and "عملیات" in headers_text, headers_text
             await cdp.evaluate("__themeAudit('dark')")
@@ -923,21 +1023,34 @@ async def run():
             await cdp.screenshot(shots / "12_mobile_menu.png")
             overflow = await cdp.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 2")
             print("✓ نمای موبایل; بدون سرریز افقی:", overflow)
-            # نمای موبایل تب‌های جدید
-            await cdp.evaluate("document.querySelector('.tab[data-tab=discounts]').click()")
+            # Navigate through the actual mobile drawer, not hidden desktop controls.
+            assert overflow
+            async def mobile_tab(tab):
+                await cdp.evaluate("document.querySelector('#nav-toggle').click()")
+                await cdp.wait_for("!!document.querySelector('.drawer-open .tab.active') && !document.querySelector('#tabs').inert")
+                await cdp.evaluate("document.querySelector('.tab[data-tab=%s]').click()" % tab)
+                await cdp.wait_for("document.querySelector('#tabs').inert && !document.querySelector('.stage').inert")
+            await mobile_tab('discounts')
             await cdp.wait_for("!!document.querySelector('#content .card h2') && document.querySelector('#content .card h2').textContent.includes('کدهای تخفیف')")
             await asyncio.sleep(0.2)
             overflow_disc = await cdp.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 2")
-            await cdp.evaluate("document.querySelector('.tab[data-tab=broadcast]').click()")
+            assert overflow_disc
+            await mobile_tab('broadcast')
             await cdp.wait_for("!!document.querySelector('#bc-text')")
             await asyncio.sleep(0.2)
             overflow_bc = await cdp.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 2")
-            await cdp.evaluate("document.querySelector('.tab[data-tab=settings]').click()")
+            assert overflow_bc
+            await mobile_tab('settings')
             await cdp.wait_for("!!document.querySelector('#set-save-trial')")
             await asyncio.sleep(0.2)
             overflow_settings = await cdp.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 2")
             print("✓ نمای موبایل تب‌های تخفیف/پیام همگانی/تنظیمات; بدون سرریز افقی:", overflow_disc, overflow_bc, overflow_settings)
             assert overflow_settings, "settings tab should not overflow horizontally on mobile"
+            assert await cdp.evaluate("""(() => {
+              const cards = [...document.querySelectorAll('#content .card')].map(c => c.getBoundingClientRect());
+              return cards.length >= 7 && cards.every((r, i) => r.width >= innerWidth - 40 &&
+                (!i || (r.top >= cards[i-1].bottom && r.top - cards[i-1].bottom <= 16)));
+            })()"""), "settings should stack in reading order on mobile"
             await cdp.send("Emulation.setDeviceMetricsOverride", {"width": 1360, "height": 950, "deviceScaleFactor": 1, "mobile": False})
 
             # ---------- 7.5) Light theme sweep across every tab ----------
@@ -1017,6 +1130,8 @@ async def run():
             assert "vol_80" in api_state["planKeys"]
 
             # ---------- 9) Logout ----------
+            await cdp.evaluate("document.querySelector('.account summary').click()")
+            await cdp.wait_for("!!document.querySelector('.account[open] .account-options button')")
             await cdp.evaluate("__clickText('.topbar button', 'خروج')")
             await cdp.wait_for("!!document.querySelector('.auth-card') && document.querySelector('.auth-card h1').textContent.includes('ورود')")
             audit = await cdp.evaluate("__themeAudit('dark')")

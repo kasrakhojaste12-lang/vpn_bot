@@ -135,33 +135,27 @@ async def _fetch_individually(client, usernames: list[str]) -> dict[str, dict]:
     """fallback: دریافت تک‌به‌تک با محدودیت همزمانی و تأخیر (برای پنل‌های قدیمی‌تر)."""
     concurrency = max(1, min(int(getattr(config, "SERVICE_NOTIFY_FETCH_CONCURRENCY", 5) or 5), 20))
     delay = max(0.0, float(getattr(config, "SERVICE_NOTIFY_REQUEST_DELAY_SECONDS", 0.1) or 0))
-    sem = asyncio.Semaphore(concurrency)
     result: dict[str, dict] = {}
 
     async def fetch_one(username: str):
-        async with sem:
-            try:
-                data = await client.get_user(username)
-                if isinstance(data, dict):
-                    result[username] = data
-            except PasarGuardNotFound:
-                return None
-            except PasarGuardError as exc:
-                if isinstance(exc, (PasarGuardAuthError, PasarGuardUnavailable)):
-                    raise
-                logger.warning(
-                    "دریافت اطلاعات سرویس %s برای اعلان ناموفق بود: %s",
-                    username, exc.message,
-                )
-            finally:
-                if delay > 0:
-                    await asyncio.sleep(delay)
-        return None
+        try:
+            data = await client.get_user(username)
+            if not isinstance(data, dict) or not data:
+                raise PasarGuardError("پاسخ سرویس نامعتبر است.")
+            result[username] = data
+        except PasarGuardNotFound:
+            return
 
-    outcomes = await asyncio.gather(*[fetch_one(u) for u in usernames], return_exceptions=True)
-    fatal = [o for o in outcomes if isinstance(o, PasarGuardError)]
-    if fatal and not result:
-        raise fatal[0]
+    # Only a confirmed 404 means deletion. Stop the batch on lookup errors.
+    for i in range(0, len(usernames), concurrency):
+        outcomes = await asyncio.gather(
+            *(fetch_one(u) for u in usernames[i:i + concurrency]), return_exceptions=True
+        )
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                raise outcome
+        if delay > 0 and i + concurrency < len(usernames):
+            await asyncio.sleep(delay)
     return result
 
 
@@ -422,7 +416,6 @@ async def check_services(bot, now: int | None = None, settings: dict | None = No
         )
         return stats
 
-    user_cache: dict[int, dict | None] = {}
     send_delay = max(0.0, float(getattr(config, "SERVICE_NOTIFY_SEND_DELAY_SECONDS", 0.05) or 0))
 
     for target in targets:
@@ -434,9 +427,7 @@ async def check_services(bot, now: int | None = None, settings: dict | None = No
             logger.debug("سرویس %s در پنل PasarGuard یافت نشد (حذف‌شده)؛ رد شد.", username)
             continue
 
-        if user_id not in user_cache:
-            user_cache[user_id] = await db.get_user(user_id)
-        user = user_cache[user_id]
+        user = await db.get_user(user_id)
         if not user:
             stats["skipped"] += 1
             continue
@@ -568,6 +559,11 @@ async def check_services(bot, now: int | None = None, settings: dict | None = No
 
         sent_any = False
         if chosen_kind and template_key:
+            # The panel recheck may have taken several network retries.
+            user = await db.get_user(user_id)
+            if not user or user.get("is_banned") or user.get("bot_blocked"):
+                stats["skipped_blocked"] += 1
+                continue
             values = _build_message_values(target, panel_user, user, now_ts)
             if chosen_kind == "ended":
                 ok, _blocked = await _send_notification(
@@ -575,8 +571,6 @@ async def check_services(bot, now: int | None = None, settings: dict | None = No
                 )
             else:
                 ok, _blocked = await _send_notification(bot, user_id, template_key, values)
-            if send_delay > 0:
-                await asyncio.sleep(send_delay)
             if ok:
                 sent_any = True
                 stats["notified"] += 1
@@ -610,10 +604,19 @@ async def check_services(bot, now: int | None = None, settings: dict | None = No
         old_limit_saved = None if state is None else state.get("last_data_limit")
         old_expire_saved = None if state is None else state.get("last_expire")
         if (state is None or baseline_reset or sent_any
-                or old_limit_saved != snap["total"] or old_expire_saved != snap["expire"]):
-            await db.save_service_notification_state(
+                or old_limit_saved != snap["total"] or old_expire_saved != snap["expire"]
+                or any(state.get(key) != value for key, value in flags.items())):
+            # Finish the write before pacing or propagating an orderly shutdown.
+            save = asyncio.create_task(db.save_service_notification_state(
                 username, user_id, flags, snap["total"], snap["expire"]
-            )
+            ))
+            try:
+                await asyncio.shield(save)
+            except asyncio.CancelledError:
+                await save
+                raise
+        if chosen_kind and send_delay > 0:
+            await asyncio.sleep(send_delay)
 
     if stats["notified"] or stats["errors"]:
         logger.info(

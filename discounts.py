@@ -14,7 +14,7 @@ import time
 import database as db
 import menu_service
 
-RESERVATION_TTL_SECONDS = 30 * 60
+RESERVATION_TTL_SECONDS = db.DISCOUNT_RESERVATION_TTL
 MAX_CODE_LENGTH = 32
 
 ERROR_TEXT_KEYS = {
@@ -57,25 +57,13 @@ async def apply_discount(user_id: int, raw_code: str, plan: dict,
         return {"ok": False, "error": "not_found"}
     plan_key = str(plan.get("plan_key") or "")
 
-    if (existing_discount
-            and existing_discount.get("plan_key") == plan_key
-            and existing_discount.get("code_norm") == normalized
-            and existing_discount.get("redemption_id")):
-        red = await db.get_discount_redemption(int(existing_discount["redemption_id"]))
-        if red and red["status"] == "reserved":
-            return {"ok": True, "discount": existing_discount, "already": True}
-
     result = await db.reserve_discount_redemption(
         normalized, int(user_id), plan_key, int(plan.get("price") or 0),
         int(time.time()), RESERVATION_TTL_SECONDS,
+        existing_id=(existing_discount or {}).get("redemption_id"),
     )
     if not result.get("ok"):
         return result
-
-    if existing_discount and existing_discount.get("redemption_id"):
-        await db.release_discount_redemption(
-            int(existing_discount["redemption_id"]), int(user_id)
-        )
 
     discount = {
         "redemption_id": result["redemption_id"],
@@ -88,7 +76,7 @@ async def apply_discount(user_id: int, raw_code: str, plan: dict,
         "discount_amount": int(result["discount_amount"]),
         "final_amount": int(result["final_amount"]),
     }
-    return {"ok": True, "discount": discount}
+    return {"ok": True, "discount": discount, "already": result["already"]}
 
 
 async def release_from_state(state, user_id: int | None) -> None:

@@ -9,7 +9,7 @@ env/
 
 # Environment / secrets
 .env
-config.py
+.env.local
 
 # Local database
 vpnbot.db
