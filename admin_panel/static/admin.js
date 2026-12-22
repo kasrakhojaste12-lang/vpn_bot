@@ -235,6 +235,40 @@
     return data || {};
   }
 
+  function makeThemeToggle(className) {
+    const icon = h('span', { class: 'theme-icon', 'aria-hidden': 'true' }, '🌓');
+    const text = h('span', { class: 'theme-label' }, 'خودکار');
+    const btn = h('button', {
+      class: className || 'btn ghost sm theme-toggle',
+      type: 'button',
+      title: 'تغییر پوسته (خودکار / روشن / تیره)',
+      'aria-label': 'تغییر پوسته پنل',
+      onClick: (e) => {
+        e.stopPropagation();
+        if (window.AdminTheme) window.AdminTheme.cycleMode();
+      },
+    }, icon, text);
+    const sync = () => {
+      const mode = window.AdminTheme ? window.AdminTheme.getMode() : 'auto';
+      const labels = { auto: 'خودکار', light: 'روشن', dark: 'تیره' };
+      const icons = { auto: '🌓', light: '☀️', dark: '🌙' };
+      icon.textContent = icons[mode] || icons.auto;
+      text.textContent = labels[mode] || labels.auto;
+      const resolved = window.AdminTheme ? window.AdminTheme.getResolved() : 'light';
+      btn.title = 'پوسته: ' + (labels[mode] || labels.auto) + ' — کلیک برای تغییر (اکنون ' + (resolved === 'dark' ? 'تیره' : 'روشن') + ')';
+    };
+    const onTheme = () => {
+      if (!btn.isConnected) {
+        window.removeEventListener('admin-theme-change', onTheme);
+        return;
+      }
+      sync();
+    };
+    window.addEventListener('admin-theme-change', onTheme);
+    sync();
+    return btn;
+  }
+
   // ===================== ورود / راه‌اندازی اولیه =====================
   async function showAuth() {
     state.user = null;
@@ -304,7 +338,7 @@
         : 'ربات فروش VPN — مدیریت منو، متن‌ها، کاربران، سفارش‌ها و پلن‌ها'),
       form
     );
-    document.getElementById('app').replaceChildren(h('div', { class: 'auth-wrap' }, card));
+    document.getElementById('app').replaceChildren(h('div', { class: 'auth-wrap' }, makeThemeToggle('theme-fab'), card));
     setTimeout(() => { try { username.focus(); } catch (e) {} }, 30);
   }
 
@@ -338,6 +372,7 @@
         ),
         h('div', { class: 'top-actions' },
           h('span', { class: 'who' }, '👤 ' + (state.user || '')),
+          makeThemeToggle(),
           h('button', { class: 'btn ghost sm', type: 'button', onClick: openPasswordModal }, 'تغییر رمز'),
           h('button', { class: 'btn ghost sm', type: 'button', onClick: logout }, 'خروج')
         )
@@ -819,7 +854,7 @@
 
     row.append(
       h('span', { class: 'drag-handle' }, '⋮⋮'),
-      system ? h('span', { class: 'color-dot', style: { background: '#f59e0b' } }) : h('span', { class: 'color-dot c-' + (eff.color || 'default') }),
+      h('span', { class: 'color-dot c-' + (system ? 'system' : (eff.color || 'default')) }),
       mainEl,
       h('div', { class: 'tree-actions' }, upBtn, downBtn, editBtn, addChildBtn, plansBtn, delBtn)
     );
@@ -900,7 +935,7 @@
 
   function buildSwatchChip(c) {
     if (c.kind === 'native') return h('span', { class: 'chip n-' + c.native });
-    if (c.kind === 'emoji') return h('span', { class: 'chip', style: { display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#fff', fontSize: '11px' } }, c.emoji);
+    if (c.kind === 'emoji') return h('span', { class: 'chip emoji-chip' }, c.emoji);
     return h('span', { class: 'chip n-default' });
   }
 
@@ -2062,7 +2097,7 @@
       h('td', { class: 'mono' }, (e.created_at || '').slice(0, 19)),
       h('td', null, h('span', { class: 'mono' }, String(e.user_id)), e.username ? ' (@' + e.username + ')' : ''),
       h('td', null, e.type_label),
-      h('td', { style: { color: e.is_credit ? '#059669' : '#dc2626', fontWeight: '600', direction: 'ltr', textAlign: 'right' } },
+      h('td', { class: 'ledger-amount ' + (e.is_credit ? 'credit' : 'debit') },
         (e.is_credit ? '+' : '−') + ' ' + e.amount_text),
       h('td', null, e.hold_amount ? ((e.hold_amount > 0 ? '+' : '−') + ' ' + e.hold_amount_text) : '—'),
       h('td', null, e.balance_text),
@@ -2099,6 +2134,199 @@
   }
 
   // ===================== تنظیمات اعلان‌ها =====================
+  function buildMembershipCard(data) {
+    const ms = data.membership || {};
+    const enabledCb = h('input', { type: 'checkbox', id: 'set-membership-enabled' });
+    enabledCb.checked = !!ms.enabled;
+    const badge = h('span', { class: 'badge ' + (ms.enabled ? 'green' : 'red'), id: 'set-membership-status' },
+      ms.enabled ? '🟢 روشن' : '🔴 خاموش');
+    enabledCb.addEventListener('change', () => {
+      badge.textContent = enabledCb.checked ? '🟢 روشن' : '🔴 خاموش';
+      badge.className = 'badge ' + (enabledCb.checked ? 'green' : 'red');
+    });
+    const allowCb = h('input', { type: 'checkbox', id: 'set-membership-allow-on-error' });
+    allowCb.checked = ms.allow_on_error !== false;
+    const verifiedCount = h('span', { id: 'set-membership-verified-count' }, 'کاربران تأییدشده: ' + fa(ms.verified_count || 0));
+    const channelsBox = h('div', { id: 'set-membership-channels' });
+
+    function addChannelRow(channel) {
+      const ch = channel || {};
+      const chatInput = h('input', {
+        class: 'input membership-chat-id', type: 'text', dir: 'ltr', autocomplete: 'off',
+        placeholder: '-1001234567890 یا @channel', value: ch.chat_id || '',
+      });
+      const urlInput = h('input', {
+        class: 'input membership-join-url', type: 'text', dir: 'ltr', autocomplete: 'off',
+        placeholder: 'https://t.me/+InviteLink', value: ch.join_url || '',
+      });
+      const labelInput = h('input', {
+        class: 'input membership-label', type: 'text', autocomplete: 'off',
+        placeholder: 'برچسب دکمه (اختیاری — پیش‌فرض: عضویت در کانال)', value: ch.label || '',
+      });
+      const row = h('div', { class: 'membership-channel-row' },
+        h('div', { class: 'channel-row-head' },
+          h('span', null, 'کانال'),
+          h('button', {
+            class: 'icon-btn danger membership-remove', type: 'button',
+            title: 'حذف کانال', 'aria-label': 'حذف کانال',
+            onClick: () => row.remove(),
+          }, '✕')
+        ),
+        h('div', { class: 'membership-channel-grid' },
+          h('div', { class: 'field' },
+            h('label', null, 'شناسه کانال (Channel ID یا @username)'),
+            chatInput
+          ),
+          h('div', { class: 'field' },
+            h('label', null, 'لینک عضویت / دعوت کانال (URL دکمه)'),
+            urlInput
+          ),
+          h('div', { class: 'field field-full' },
+            h('label', null, 'برچسب دکمه این کانال (اختیاری)'),
+            labelInput
+          )
+        )
+      );
+      channelsBox.appendChild(row);
+    }
+
+    function collectChannels() {
+      return Array.from(channelsBox.querySelectorAll('.membership-channel-row')).map((row) => ({
+        chat_id: (row.querySelector('.membership-chat-id').value || '').trim(),
+        join_url: (row.querySelector('.membership-join-url').value || '').trim(),
+        label: (row.querySelector('.membership-label').value || '').trim(),
+      }));
+    }
+
+    const initialChannels = Array.isArray(ms.channels) ? ms.channels : [];
+    if (initialChannels.length) initialChannels.forEach((ch) => addChannelRow(ch));
+    else addChannelRow(null);
+
+    const addBtn = h('button', {
+      class: 'btn ghost sm', id: 'set-membership-add-channel', type: 'button',
+      onClick: () => addChannelRow(null),
+    }, '＋ افزودن کانال');
+
+    const errBox = h('div', { class: 'field-error hidden', id: 'set-membership-error' });
+    const testBox = h('div', { id: 'set-membership-test-result' });
+    const testBtn = h('button', {
+      class: 'btn ghost', id: 'set-membership-test', type: 'button',
+    }, '🧪 تست وضعیت ربات در کانال');
+    testBtn.addEventListener('click', async () => {
+      testBtn.disabled = true;
+      clear(testBox).appendChild(h('div', { class: 'muted' }, 'در حال تست وضعیت ربات در کانال‌ها…'));
+      const channels = collectChannels().filter((ch) => ch.chat_id);
+      try {
+        const res = await api('/membership/test', { method: 'POST', body: { channels } });
+        const rows = res.results || [];
+        clear(testBox);
+        if (!rows.length) {
+          testBox.appendChild(h('div', { class: 'muted' }, 'نتیجه‌ای برای نمایش نیست.'));
+        }
+        rows.forEach((r) => {
+          const ok = !!r.ok;
+          const metaParts = ['شناسه: ' + (r.chat_id || '—')];
+          if (r.bot_status) metaParts.push('وضعیت ربات: ' + r.bot_status);
+          if (r.members_count != null) metaParts.push('تعداد اعضا: ' + fa(r.members_count));
+          if (r.title) metaParts.push('عنوان: ' + r.title);
+          testBox.appendChild(h('div', { class: 'test-result-row ' + (ok ? 'ok' : 'err') },
+            h('strong', null, (ok ? '✅ ' : '❌ ') + (r.title || r.chat_id || 'کانال')),
+            h('div', { class: 'result-detail' }, r.message || ''),
+            h('div', { class: 'result-detail mono', style: { direction: 'rtl', unicodeBidi: 'plaintext' } }, metaParts.join(' — '))
+          ));
+        });
+      } catch (err) {
+        clear(testBox).appendChild(h('div', { class: 'field-error' },
+          (err.fields && Object.values(err.fields).join(' ')) || err.message || 'خطا در تست کانال'));
+      } finally {
+        testBtn.disabled = false;
+      }
+    });
+
+    const saveBtn = h('button', {
+      class: 'btn', id: 'set-save-membership', type: 'button',
+    }, 'ذخیره تنظیمات عضویت اجباری');
+    saveBtn.addEventListener('click', async () => {
+      saveBtn.disabled = true;
+      errBox.classList.add('hidden');
+      const body = {
+        membership: {
+          enabled: enabledCb.checked,
+          allow_on_error: allowCb.checked,
+          channels: collectChannels(),
+        },
+      };
+      try {
+        const res = await api('/settings', { method: 'PUT', body });
+        const saved = res.membership || body.membership;
+        enabledCb.checked = !!saved.enabled;
+        allowCb.checked = saved.allow_on_error !== false;
+        badge.textContent = saved.enabled ? '🟢 روشن' : '🔴 خاموش';
+        badge.className = 'badge ' + (saved.enabled ? 'green' : 'red');
+        if (res.membership && res.membership.verified_count != null) {
+          verifiedCount.textContent = 'کاربران تأییدشده: ' + fa(res.membership.verified_count || 0);
+        }
+        toast('تنظیمات عضویت اجباری ذخیره شد و بلافاصله اعمال می‌شود.', 'ok');
+      } catch (err) {
+        errBox.textContent = (err.fields && Object.values(err.fields).join(' ')) || err.message || 'خطا در ذخیره';
+        errBox.classList.remove('hidden');
+      } finally {
+        saveBtn.disabled = false;
+      }
+    });
+
+    const textKeys = (ms.text_keys || [
+      'membership_join_notice_text', 'membership_btn_join', 'membership_btn_check',
+      'membership_not_joined_text', 'membership_success_text', 'membership_blocked_text',
+    ]);
+    return h('section', { class: 'card', id: 'membership-settings-card', style: { marginTop: '16px' } },
+      h('div', { class: 'card-head' },
+        h('h2', null, 'عضویت اجباری در کانال'),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+          h('span', { class: 'badge blue', id: 'set-membership-verified-count-wrap' }, verifiedCount),
+          badge
+        )
+      ),
+      h('p', { class: 'hint' },
+        'وقتی روشن باشد، کاربران غیرادمین تا زمانی که در همه کانال‌های زیر عضو نشوند نمی‌توانند از امکانات ربات (منو، دستورها، خرید، کیف پول، تست رایگان و…) استفاده کنند. ' +
+        'کاربر باید در همه کانال‌ها عضو شود؛ برای هر کانال یک دکمه لینک و یک دکمه «✅ عضو شدم» نمایش داده می‌شود. ادمین‌های ADMIN_IDS همیشه مجاز هستند و پیام‌های همگانی/سیستمی از این بررسی معاف‌اند.'
+      ),
+      h('label', { class: 'check-row', style: { marginBottom: '12px' } },
+        enabledCb,
+        h('div', null,
+          h('strong', null, 'فعال بودن عضویت اجباری'),
+          h('div', { class: 'muted', style: { fontSize: '12px' } },
+            'پیش‌فرض خاموش است تا زمان تنظیم کانال‌ها. اگر خاموش باشد هیچ بررسی عضویتی انجام نمی‌شود.')
+        )
+      ),
+      h('div', { class: 'field', style: { marginBottom: '8px' } },
+        h('label', { style: { fontWeight: '600', display: 'block', marginBottom: '6px' } }, 'کانال‌ها'),
+        h('div', { class: 'hint', style: { marginBottom: '8px', fontSize: '12px' } },
+          'برای هر کانال، شناسه عددی (مثل -1001234567890) یا @username را برای بررسی getChatMember و لینک عضویت/دعوت را برای دکمه شیشه‌ای وارد کنید. ' +
+          'برای کانال خصوصی، شناسه عددی کانال را وارد و لینک دعوت آن را قرار دهید. ربات باید در هر کانال ادمین باشد.'),
+        channelsBox,
+        addBtn
+      ),
+      h('label', { class: 'check-row', style: { marginBottom: '12px' } },
+        allowCb,
+        h('div', null,
+          h('strong', null, 'اجازه دادن به کاربران هنگام خطای بررسی عضویت (پیشنهادشده)'),
+          h('div', { class: 'muted', style: { fontSize: '12px' } },
+            'اگر getChatMember خطا داد (ربات ادمین نیست، شناسه اشتباه، 429/خطای API) و این گزینه روشن باشد، کاربران موقتاً مجاز می‌شوند تا فروشگاه از کار نیفتد؛ خطا برای ادمین‌ها (با محدودیت نرخ) ارسال می‌شود. اگر خاموش باشد، در زمان خطا کاربران غیرادمین مسدود می‌مانند.')
+        )
+      ),
+      h('div', { class: 'hint', style: { marginBottom: '8px', fontSize: '12px' } },
+        'متن‌ها و برچسب‌های دکمه‌ها از تب «متن‌ها» قابل ویرایش هستند: ' + textKeys.join('، ')),
+      errBox,
+      h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+        saveBtn,
+        testBtn,
+        h('button', { class: 'btn ghost', type: 'button', onClick: () => switchTab('texts') }, 'ویرایش متن‌های عضویت اجباری')
+      ),
+      testBox
+    );
+  }
+
   async function renderSettingsTab(content) {
     const data = await api('/settings');
     if (state.tab !== 'settings' || !content.isConnected) return;
@@ -2237,7 +2465,7 @@
       h('div', { style: { display: 'flex', gap: '12px', flexWrap: 'wrap', marginBottom: '8px' } },
         aaMaxAmount, aaDailyLimit
       ),
-      h('div', { class: 'hint', style: { marginBottom: '10px', fontSize: '12px', color: '#b45309' } },
+      h('div', { class: 'hint hint-warning', style: { marginBottom: '10px', fontSize: '12px' } },
         '⚠️ هشدار: اگر دامنه را «کیف پول + کارت‌به‌کارت/فیش» یا «همه سفارش‌ها» انتخاب کنید، سفارش‌های پرداخت‌شده با فیش/کارت‌به‌کارت بدون بررسی انسانی ادمین به‌صورت خودکار تایید می‌شوند. برای بررسی دستی فیش‌ها، گزینه «فقط پرداخت از کیف پول» را نگه دارید.'),
       h('div', { class: 'hint', style: { marginBottom: '8px', fontSize: '12px' } },
         'سفارش‌های بالاتر از سقف مبلغ یا خارج از سقف روزانه کاربر، به‌صورت دستی منتظر تایید ادمین می‌مانند. هر تایید خودکار با نشانه auto در تاریخچه سفارش ثبت می‌شود.'),
@@ -2442,7 +2670,8 @@
         : h('div', { class: 'empty' }, 'هنوز کاربری تست رایگان دریافت نکرده است.')
     );
 
-    content.replaceChildren(newUserCard, autoApproveCard, serviceCard, trialCard, trialListCard);
+    const membershipCard = buildMembershipCard(data);
+    content.replaceChildren(newUserCard, autoApproveCard, membershipCard, serviceCard, trialCard, trialListCard);
   }
 
   // ===================== پلن‌ها =====================
@@ -2918,7 +3147,7 @@
     let photoName = '';
     const photoInput = h('input', { type: 'file', id: 'bc-photo', accept: 'image/jpeg,image/png,image/webp' });
     const photoStatus = h('div', { class: 'muted', style: { fontSize: '12px', marginTop: '4px' } }, 'تصویری انتخاب نشده است (اختیاری — حداکثر ۵ مگابایت).');
-    const photoThumb = h('img', { alt: 'preview', style: { display: 'none', maxWidth: '180px', maxHeight: '110px', borderRadius: '8px', border: '1px solid #e2e8f0', marginTop: '6px' } });
+    const photoThumb = h('img', { alt: 'preview', style: { display: 'none', maxWidth: '180px', maxHeight: '110px', borderRadius: '8px', border: '1px solid var(--border)', marginTop: '6px' } });
     const removePhotoBtn = h('button', { class: 'btn ghost sm', type: 'button', style: { display: 'none', marginTop: '6px' } }, 'حذف تصویر');
 
     function resetPhoto() {
@@ -3151,7 +3380,7 @@
           groupsInput.value = known.concat(extra).join(',');
         });
         return h('label', {
-          style: { display: 'flex', alignItems: 'flex-start', gap: '8px', padding: '6px 8px', border: '1px solid #e2e8f0', borderRadius: '8px', cursor: 'pointer' },
+          class: 'check-row', style: { alignItems: 'flex-start' },
         },
           cb,
           h('div', null,
@@ -3195,8 +3424,7 @@
       if (res.ok) {
         const groupsCount = Array.isArray(res.groups) ? res.groups.length : 0;
         clear(testBox).appendChild(h('div', {
-          class: 'error-box',
-          style: { background: '#ecfdf5', borderColor: '#a7f3d0', color: '#065f46', marginBottom: '0' },
+          class: 'success-box',
         },
           '✅ اتصال موفق — ادمین: ' + (res.admin_username || '—') +
           ' — روش احراز هویت: ' + (PANEL_AUTH_MODE_LABEL[res.auth_mode] || res.auth_mode) +

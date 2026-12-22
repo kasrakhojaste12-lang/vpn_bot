@@ -26,6 +26,8 @@ async def init_db():
                 invite_count    INTEGER DEFAULT 0,
                 referred_by     INTEGER,
                 is_banned       INTEGER DEFAULT 0,
+                membership_verified    INTEGER NOT NULL DEFAULT 0,
+                membership_verified_at TEXT,
                 created_at      TEXT DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -360,6 +362,11 @@ async def init_db():
         await _ensure_column(db, "users", "bot_blocked", "INTEGER NOT NULL DEFAULT 0")
         await _ensure_column(db, "users", "bot_blocked_reason", "TEXT")
         await _ensure_column(db, "users", "bot_blocked_at", "TEXT")
+        await _ensure_column(db, "users", "membership_verified", "INTEGER NOT NULL DEFAULT 0")
+        await _ensure_column(db, "users", "membership_verified_at", "TEXT")
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_users_membership_verified ON users(membership_verified)"
+        )
         await _ensure_column(db, "transactions", "original_amount", "INTEGER")
         await _ensure_column(db, "transactions", "discount_code", "TEXT")
         await _ensure_column(db, "transactions", "discount_amount", "INTEGER DEFAULT 0")
@@ -827,6 +834,38 @@ async def set_ban_status(telegram_id: int, is_banned: bool):
             (1 if is_banned else 0, telegram_id)
         )
         await db.commit()
+
+
+async def set_user_membership_verified(telegram_id: int, verified: bool) -> None:
+    """ثبت آخرین وضعیت تأیید عضویت کانال برای شمارنده کاربران تأییدشده."""
+    async with aiosqlite.connect(DB_NAME) as db:
+        if verified:
+            await db.execute(
+                """UPDATE users
+                   SET membership_verified = 1,
+                       membership_verified_at = CURRENT_TIMESTAMP
+                   WHERE telegram_id = ?""",
+                (int(telegram_id),),
+            )
+        else:
+            await db.execute(
+                """UPDATE users
+                   SET membership_verified = 0,
+                       membership_verified_at = NULL
+                   WHERE telegram_id = ?""",
+                (int(telegram_id),),
+            )
+        await db.commit()
+
+
+async def get_membership_verified_count() -> int:
+    """تعداد کاربرانی که آخرین بررسی عضویت آن‌ها موفق بوده است."""
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute(
+            "SELECT COUNT(*) FROM users WHERE membership_verified = 1"
+        )
+        row = await cursor.fetchone()
+        return int(row[0]) if row else 0
 
 
 async def increment_invite_count(telegram_id: int) -> int:

@@ -20,6 +20,7 @@ from aiohttp import web
 
 import config
 import database as db
+import membership
 import services
 from admin_panel.routes import admin_middleware, register_admin_routes
 from config import (
@@ -89,6 +90,18 @@ async def auth_middleware(request: web.Request, handler):
         return web.json_response({"error": "not_registered"}, status=403)
     if db_user["is_banned"] and not is_admin:
         return web.json_response({"error": "banned"}, status=403)
+
+    # عضویت اجباری کانال: کاربر غیرعضو (غیرادمین) به APIهای فروشگاه دسترسی ندارد
+    if not is_admin:
+        try:
+            result = await membership.is_allowed(request.app.get("bot"), tg_id)
+        except Exception:
+            result = None  # خطای غیرمنتظره: طبق سیاست پیش‌فرض اجازه عبور
+        if result is not None and not result.allowed:
+            message = await membership.blocked_text(user.get("first_name", ""))
+            return web.json_response(
+                {"error": "membership_required", "message": message}, status=403
+            )
 
     return await handler(request)
 

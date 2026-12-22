@@ -1006,10 +1006,16 @@ def get_shared_dispatcher():
     """Dispatcher مشترک تست‌ها (روترها singleton هستند و فقط یک بار attach می‌شوند)"""
     global _SHARED_DP
     if _SHARED_DP is None:
-        from handlers import admin_handlers, common_handlers, referral_handlers
+        from handlers import admin_handlers, common_handlers, membership_handlers, referral_handlers
+        from middlewares import BanCheckMiddleware, MembershipGateMiddleware
         dp = Dispatcher(storage=MemoryStorage())
-        # همان ترتیب main.py
+        # همان میان‌افزارها و ترتیب main.py
+        dp.message.middleware(BanCheckMiddleware())
+        dp.callback_query.middleware(BanCheckMiddleware())
+        dp.message.outer_middleware(MembershipGateMiddleware())
+        dp.callback_query.outer_middleware(MembershipGateMiddleware())
         dp.include_router(common_handlers.router)
+        dp.include_router(membership_handlers.router)
         dp.include_router(dynamic_handlers.router)
         dp.include_router(admin_handlers.router)
         dp.include_router(referral_handlers.router)

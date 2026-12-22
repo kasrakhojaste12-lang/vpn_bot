@@ -23,6 +23,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import aiohttp
 from aiohttp import web
@@ -123,7 +124,7 @@ class CDP:
         await self.ws.close()
 
 
-SET_VALUE_JS = """
+SET_VALUE_JS = r"""
 function __setValue(sel, val) {
   const el = document.querySelector(sel);
   if (!el) throw new Error('element not found: ' + sel);
@@ -164,6 +165,94 @@ function __menuRow(labelPart, parentId) {
     if (parentId !== undefined && r.dataset.parent !== String(parentId)) return false;
     return true;
   });
+}
+function __parseRgb(str) {
+  const m = String(str || '').match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+  if (!m) return null;
+  return { r: +m[1], g: +m[2], b: +m[3], a: m[4] === undefined ? 1 : +m[4] };
+}
+function __luminance(c) {
+  const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+  return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b);
+}
+function __contrast(a, b) {
+  const l1 = __luminance(a), l2 = __luminance(b);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+function __effectiveBg(el) {
+  let cur = el;
+  while (cur && cur !== document.documentElement) {
+    const cs = getComputedStyle(cur);
+    const c = __parseRgb(cs.backgroundColor);
+    if (c && c.a > 0.5) return c;
+    if (cs.backgroundImage && cs.backgroundImage !== 'none' && (!c || c.a < 0.5)) return null;
+    cur = cur.parentElement;
+  }
+  return __parseRgb(getComputedStyle(document.body).backgroundColor);
+}
+function __themeAudit(expected) {
+  const root = document.documentElement;
+  const theme = root.dataset.theme;
+  const mode = root.dataset.themeMode;
+  if (expected && theme !== expected) throw new Error('theme expected ' + expected + ' got ' + theme);
+  const bodyBg = __parseRgb(getComputedStyle(document.body).backgroundColor);
+  const colorScheme = getComputedStyle(root).colorScheme || '';
+  const input = document.querySelector('.input, .select, .textarea');
+  if (theme === 'dark') {
+    if (!bodyBg || bodyBg.r > 60) throw new Error('dark body bg too light: ' + JSON.stringify(bodyBg));
+    if (input) {
+      const bg = __parseRgb(getComputedStyle(input).backgroundColor);
+      if (bg && bg.r > 90) throw new Error('white/light input in dark theme');
+    }
+    if (colorScheme && !colorScheme.includes('dark')) throw new Error('color-scheme not dark: ' + colorScheme);
+    const white = [];
+    for (const el of document.querySelectorAll('body *')) {
+      const r = el.getBoundingClientRect();
+      if (r.width * r.height < 1500) continue;
+      const cs = getComputedStyle(el);
+      if (cs.visibility === 'hidden' || cs.display === 'none') continue;
+      const c = __parseRgb(cs.backgroundColor);
+      if (c && c.a > 0.8 && c.r > 240 && c.g > 240 && c.b > 240) {
+        white.push((el.tagName + '.' + (el.className || '')).slice(0, 90));
+      }
+    }
+    if (white.length) throw new Error('white boxes in dark theme: ' + white.slice(0, 6).join(' | '));
+  } else {
+    if (!bodyBg || bodyBg.r < 150) throw new Error('light body bg too dark: ' + JSON.stringify(bodyBg));
+    if (input) {
+      const bg = __parseRgb(getComputedStyle(input).backgroundColor);
+      if (bg && bg.r < 100) throw new Error('dark input in light theme');
+    }
+    if (colorScheme && !colorScheme.includes('light')) throw new Error('color-scheme not light: ' + colorScheme);
+  }
+  const checks = [
+    ['body', document.body],
+    ['.card', document.querySelector('.card')],
+    ['.auth-card', document.querySelector('.auth-card')],
+    ['.input', document.querySelector('.input, .select, .textarea')],
+    ['.tbl th', document.querySelector('.tbl th')],
+    ['.tbl td', document.querySelector('.tbl td')],
+    ['.btn', document.querySelector('.card .btn, .modal .btn, .auth-card .btn') || document.querySelector('.btn')],
+    ['.modal', document.querySelector('.modal')],
+    ['.error-box', document.querySelector('.error-box:not(.hidden)')],
+    ['.tab.active', document.querySelector('.tab.active')],
+    ['.hint', document.querySelector('.hint')],
+  ];
+  const fails = [];
+  for (const [label, el] of checks) {
+    if (!el) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    const cs = getComputedStyle(el);
+    const fg = __parseRgb(cs.color);
+    const bg = __effectiveBg(el);
+    if (!fg || !bg) continue;
+    const ratio = __contrast(fg, bg);
+    const min = label === '.hint' ? 2.8 : 3.0;
+    if (ratio < min) fails.push(label + '=' + ratio.toFixed(2));
+  }
+  if (fails.length) throw new Error('low contrast in ' + theme + ': ' + fails.join(', '));
+  return { theme: theme, mode: mode, bodyBg: bodyBg, colorScheme: colorScheme, inputs: !!input };
 }
 """
 
@@ -215,11 +304,22 @@ async def run():
     await mock_panel.start()
 
     class FakeBot:
+        id = 123456
+
         async def send_message(self, *a, **k):
             return None
 
         async def send_photo(self, *a, **k):
             return None
+
+        async def get_chat(self, chat_id):
+            return SimpleNamespace(title="کانال E2E", username=str(chat_id).lstrip("@"))
+
+        async def get_chat_member(self, chat_id, user_id):
+            return SimpleNamespace(status="administrator")
+
+        async def get_chat_member_count(self, chat_id):
+            return 123
 
     from webapp import create_app
     app = create_app(FakeBot())
@@ -260,8 +360,52 @@ async def run():
             await cdp.send("Page.enable")
             await cdp.send("Runtime.enable")
             await cdp.send("Emulation.setDeviceMetricsOverride", {"width": 1360, "height": 950, "deviceScaleFactor": 1, "mobile": False})
+            await cdp.evaluate(SET_VALUE_JS)
+            # پیش‌فرض پوسته «خودکار» است و باید پیش از اولین رنگ‌آمیزی از prefers-color-scheme پیروی کند
+            await cdp.send("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": "dark"}]})
             await cdp.send("Page.navigate", {"url": base + "/admin/"})
             await cdp.wait_for("document.readyState === 'complete' && !!document.querySelector('.auth-card')")
+            await cdp.evaluate(SET_VALUE_JS)
+            init_theme = await cdp.evaluate("({theme: document.documentElement.dataset.theme, mode: document.documentElement.dataset.themeMode, ls: localStorage.getItem('vpn_admin_theme'), toggle: document.querySelector('.theme-fab').textContent})")
+            assert init_theme["theme"] == "dark" and init_theme["mode"] == "auto" and init_theme["ls"] is None, init_theme
+            assert "خودکار" in init_theme["toggle"], init_theme
+            audit = await cdp.evaluate("__themeAudit('dark')")
+            print("✓ پوسته پیش‌فرض خودکار: تشخیص prefers-color-scheme تیره در صفحه ورود؛", audit["colorScheme"], audit["mode"])
+            await cdp.screenshot(shots / "01_setup_dark.png")
+
+            # چرخه دکمه: خودکار → روشن → تیره → خودکار + ذخیره در localStorage
+            await cdp.evaluate("document.querySelector('.theme-fab').click()")
+            await cdp.wait_for("document.documentElement.dataset.theme === 'light' && localStorage.getItem('vpn_admin_theme') === 'light'")
+            await asyncio.sleep(0.3)
+            await cdp.evaluate("__themeAudit('light')")
+            light_login_bg = await cdp.evaluate("getComputedStyle(document.querySelector('.auth-card')).backgroundColor")
+            await cdp.screenshot(shots / "01_setup_light.png")
+            await cdp.evaluate("document.querySelector('.theme-fab').click()")
+            await cdp.wait_for("document.documentElement.dataset.theme === 'dark' && localStorage.getItem('vpn_admin_theme') === 'dark'")
+            await asyncio.sleep(0.3)
+            await cdp.evaluate("__themeAudit('dark')")
+            dark_login_bg = await cdp.evaluate("getComputedStyle(document.querySelector('.auth-card')).backgroundColor")
+            assert light_login_bg != dark_login_bg, (light_login_bg, dark_login_bg)
+            # پایداری انتخاب پس از بارگذاری مجدد صفحه
+            await cdp.send("Page.reload")
+            await cdp.wait_for("document.readyState === 'complete' && !!document.querySelector('.auth-card') && document.documentElement.dataset.theme === 'dark'")
+            await cdp.evaluate(SET_VALUE_JS)
+            await cdp.evaluate("__themeAudit('dark')")
+            # حالت خودکار به تغییر زنده سیستم‌عامل واکنش می‌دهد
+            await cdp.evaluate("document.querySelector('.theme-fab').click()")  # dark → auto
+            await cdp.wait_for("document.documentElement.dataset.themeMode === 'auto' && document.documentElement.dataset.theme === 'dark'")
+            await cdp.send("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": "light"}]})
+            await cdp.wait_for("document.documentElement.dataset.theme === 'light'")
+            await asyncio.sleep(0.3)
+            await cdp.evaluate("__themeAudit('light')")
+            await cdp.send("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": "dark"}]})
+            await cdp.wait_for("document.documentElement.dataset.theme === 'dark'")
+            await asyncio.sleep(0.3)
+            await cdp.evaluate("__themeAudit('dark')")
+            # برای ادامه سناریو، حالت تیره صریح را انتخاب می‌کنیم
+            await cdp.evaluate("window.AdminTheme.setMode('dark')")
+            await cdp.wait_for("document.documentElement.dataset.themeMode === 'dark' && document.documentElement.dataset.theme === 'dark'")
+            print("✓ چرخه پوسته ورود (خودکار/روشن/تیره)، ذخیره localStorage، پایداری پس از reload و واکنش زنده به تغییر رنگ سیستم")
 
             # ---------- 1) Setup form ----------
             assert "راه‌اندازی اولیه" in await cdp.evaluate("document.querySelector('.auth-card h1').textContent")
@@ -273,7 +417,8 @@ async def run():
             await cdp.evaluate("document.querySelector('.auth-card button[type=submit]').click()")
             await cdp.wait_for("!!document.querySelector('.stats-grid')", timeout_message="داشبورد بارگذاری نشد")
             stats_cards = await cdp.evaluate("document.querySelectorAll('.stat').length")
-            print("✓ ورود و داشبورد; stat cards:", stats_cards)
+            audit = await cdp.evaluate("__themeAudit('dark')")
+            print("✓ ورود و داشبورد; stat cards:", stats_cards, "; پوسته تیره:", audit["theme"], audit["mode"])
             await cdp.screenshot(shots / "02_dashboard.png")
 
             # ---------- 2) Menu tab: font + full tree + interactive preview ----------
@@ -282,6 +427,7 @@ async def run():
             await cdp.evaluate(SET_VALUE_JS)
             preview_buttons = await cdp.evaluate("document.querySelectorAll('#preview-chat .tg-btn').length")
             assert preview_buttons == 8, preview_buttons
+            await cdp.evaluate("__themeAudit('dark')")
             print("✓ منوی پیش‌فرض: 16 گزینه در درخت (شامل زیرمنوها)، 8 دکمه در پیش‌نمایش اصلی")
 
             # فونت وزیرمتن (self-hosted)
@@ -491,6 +637,7 @@ async def run():
               card.querySelector('button.btn.sm:not(.ghost)').click();
             })()""")
             await cdp.wait_for("!!document.querySelector('#toast.show.ok')")
+            await cdp.evaluate("__themeAudit('dark')")
             await cdp.screenshot(shots / "06_texts.png")
             print("✓ ویرایش متن ربات از تب متن‌ها; تعداد متن‌ها:", text_count)
 
@@ -514,6 +661,7 @@ async def run():
             })()""")
             await cdp.wait_for("document.querySelectorAll('.plan-card').length === %d" % (plans_before + 1))
             await cdp.wait_for("[...document.querySelectorAll('.plan-card')].some(c => c.textContent.includes('vol_80') && c.textContent.includes('۴۵ روزه'))")
+            await cdp.evaluate("__themeAudit('dark')")
             await cdp.screenshot(shots / "10_plans.png")
             print("✓ افزودن پلن جدید (با مدت اعتبار ۴۵ روزه) از مودال; تعداد پلن‌ها:", plans_before + 1)
 
@@ -538,8 +686,10 @@ async def run():
             # مودال آمار/کاربران
             await cdp.evaluate("__clickContains('#content tbody tr button', 'کاربران و آمار')")
             await cdp.wait_for("!!document.querySelector('.modal-overlay') && document.querySelector('.modal h3').textContent.includes('E2E20')")
+            await cdp.evaluate("__themeAudit('dark')")
             await cdp.evaluate("__clickText('.modal button', 'بستن')")
             await cdp.wait_for("!document.querySelector('.modal-overlay')")
+            await cdp.evaluate("__themeAudit('dark')")
             await cdp.screenshot(shots / "10b_discounts.png")
             print("✓ تب کدهای تخفیف: ساخت E2E20 (۲۰٪، سقف ۲)، تغییر وضعیت، مودال آمار/کاربران")
 
@@ -554,12 +704,14 @@ async def run():
             await cdp.wait_for("!!document.querySelector('.modal-overlay') && document.querySelector('.modal-overlay').textContent.includes('پیش‌نمایش و تأیید پیام همگانی')")
             preview_modal_text = await cdp.evaluate("document.querySelector('.modal-overlay').textContent")
             assert "تعداد گیرندگان" in preview_modal_text and "پیام آزمایشی مرورگر" in preview_modal_text, preview_modal_text[:400]
+            await cdp.evaluate("__themeAudit('dark')")
             await cdp.screenshot(shots / "10c_broadcast_preview.png")
             await cdp.evaluate("__clickContains('.modal button', 'تأیید و ارسال')")
             await cdp.wait_for("document.querySelector('#toast').textContent.includes('صف ارسال قرار گرفت')")
             await cdp.wait_for("document.querySelector('#content').textContent.includes('تکمیل‌شده')", timeout=15)
             history_text = await cdp.evaluate("document.querySelector('#content').textContent")
             assert "پیام آزمایشی مرورگر" in history_text and "همه کاربران" in history_text, history_text[:600]
+            await cdp.evaluate("__themeAudit('dark')")
             await cdp.screenshot(shots / "10d_broadcast_history.png")
             print("✓ تب پیام همگانی: پیش‌نمایش با تعداد گیرندگان، تأیید، تاریخچه و گزارش تکمیل‌شده")
 
@@ -610,9 +762,56 @@ async def run():
               return s.auto_approve;
             })()""", await_promise=True)
             assert saved_auto2["enabled"] is False and saved_auto2["scope"] == "wallet", saved_auto2
+            await cdp.evaluate("__themeAudit('dark')")
             await cdp.screenshot(shots / "10f_settings_auto_approve.png")
             print("✓ تب تنظیمات: کارت‌های اعلان‌ها و تست رایگان; ذخیره حجم/مدت/محدودیت تست و بازخوانی از API")
             print("✓ حالت تایید خودکار: ذخیره دامنه/سقف مبلغ/سقف روزانه از UI، هشدار فیش، تغییر وضعیت 🟢/🔴 و بازگشت به پیش‌فرض")
+
+            # ---------- 4.8) عضویت اجباری کانال (کارت تنظیمات + تست + ذخیره) ----------
+            await cdp.wait_for("!!document.querySelector('#membership-settings-card') && !!document.querySelector('#set-save-membership')")
+            ms_text = await cdp.evaluate("document.querySelector('#membership-settings-card').textContent")
+            assert "عضویت اجباری در کانال" in ms_text and "کانال‌ها" in ms_text and "getChatMember" in ms_text, ms_text[:600]
+            assert await cdp.evaluate("document.querySelector('#set-membership-enabled').checked") is False
+            assert await cdp.evaluate("document.querySelector('#set-membership-allow-on-error').checked") is True
+            assert "کاربران تأییدشده: ۰" in await cdp.evaluate("document.querySelector('#set-membership-verified-count').textContent")
+            await cdp.evaluate("document.querySelector('#set-membership-enabled').click()")
+            assert "🟢 روشن" in await cdp.evaluate("document.querySelector('#set-membership-status').textContent")
+            # فعال‌سازی بدون کانال → خطای اعتبارسنجی در کارت
+            await cdp.evaluate("document.querySelector('#set-save-membership').click()")
+            await cdp.wait_for("!document.querySelector('#set-membership-error').classList.contains('hidden') && document.querySelector('#set-membership-error').textContent.includes('حداقل یک کانال')")
+            # افزودن/حذف ردیف کانال
+            await cdp.evaluate("document.querySelector('#set-membership-add-channel').click()")
+            assert await cdp.evaluate("document.querySelectorAll('.membership-channel-row').length") == 2
+            await cdp.evaluate("document.querySelectorAll('.membership-channel-row')[1].querySelector('.membership-remove').click()")
+            assert await cdp.evaluate("document.querySelectorAll('.membership-channel-row').length") == 1
+            await cdp.evaluate("__setValue('.membership-channel-row .membership-chat-id', '@e2e_channel')")
+            await cdp.evaluate("__setValue('.membership-channel-row .membership-join-url', 'https://t.me/e2e_channel')")
+            await cdp.evaluate("__setValue('.membership-channel-row .membership-label', 'کانال اصلی E2E')")
+            await cdp.evaluate("document.querySelector('#set-membership-test').click()")
+            await cdp.wait_for("document.querySelector('#set-membership-test-result').textContent.includes('ادمین است')")
+            test_ms_text = await cdp.evaluate("document.querySelector('#set-membership-test-result').textContent")
+            assert "@e2e_channel" in test_ms_text and "کانال E2E" in test_ms_text and "۱۲۳" in test_ms_text, test_ms_text
+            await cdp.evaluate("document.querySelector('#set-save-membership').click()")
+            await cdp.wait_for("document.querySelector('#toast').textContent.includes('تنظیمات عضویت اجباری ذخیره شد')")
+            saved_ms = await cdp.evaluate("""(async () => {
+              const s = await (await fetch('/admin/api/settings')).json();
+              return s.membership;
+            })()""", await_promise=True)
+            assert saved_ms["enabled"] is True and len(saved_ms["channels"]) == 1, saved_ms
+            assert saved_ms["channels"][0]["chat_id"] == "@e2e_channel"
+            assert saved_ms["channels"][0]["join_url"] == "https://t.me/e2e_channel"
+            assert saved_ms["channels"][0]["label"] == "کانال اصلی E2E"
+            assert saved_ms["allow_on_error"] is True
+            await cdp.evaluate("document.querySelector('#membership-settings-card').scrollIntoView()")
+            await cdp.evaluate("__themeAudit('dark')")
+            await cdp.screenshot(shots / "10g_settings_membership.png")
+            print("✓ کارت عضویت اجباری: پیش‌فرض خاموش، اعتبارسنجی کانال، تست وضعیت ربات در کانال، ذخیره کانال/لینک/برچسب و شمارنده تأییدشده")
+
+            # ---------- 4.9) Wallet tab (dark theme check) ----------
+            await cdp.evaluate("document.querySelector('.tab[data-tab=wallet]').click()")
+            await cdp.wait_for("!document.querySelector('#content .loading') && document.querySelector('#content').textContent.includes('دفتر تراکنش‌های کیف پول')")
+            await cdp.evaluate("__themeAudit('dark')")
+            await cdp.screenshot(shots / "10h_wallet.png")
 
             # ---------- 5) Users tab + modal ----------
             await cdp.evaluate("document.querySelector('.tab[data-tab=users]').click()")
@@ -621,9 +820,11 @@ async def run():
             await cdp.evaluate("document.querySelector('.tbl tbody tr button').click()")
             await cdp.wait_for("!!document.querySelector('.modal h3') && document.querySelector('.modal h3').textContent.includes('جزئیات کاربر')")
             modal_text = await cdp.evaluate("document.querySelector('.modal').textContent.slice(0, 120)")
+            await cdp.evaluate("__themeAudit('dark')")
             await cdp.screenshot(shots / "08_user_modal.png")
             await cdp.evaluate("__clickText('.modal button', 'بستن')")
             await cdp.wait_for("!document.querySelector('.modal-overlay')")
+            await cdp.evaluate("__themeAudit('dark')")
             print("✓ تب کاربران; تعداد ردیف‌ها:", users_rows, "; مودال جزئیات باز شد")
 
             # ---------- 5.5) PasarGuard panel tab ----------
@@ -649,6 +850,7 @@ async def run():
             await cdp.wait_for("document.querySelector('#panel-test-result').textContent.includes('اتصال موفق')")
             test_result = await cdp.evaluate("document.querySelector('#panel-test-result').textContent")
             assert "paneladmin" in test_result, test_result
+            await cdp.evaluate("__themeAudit('dark')")
             await cdp.screenshot(shots / "13_panel_settings.png")
             print("✓ تب پنل PasarGuard: ذخیره تنظیمات، دریافت گروه‌ها از پنل Mock و تست اتصال موفق")
 
@@ -658,6 +860,7 @@ async def run():
             orders_rows = await cdp.evaluate("document.querySelectorAll('.tbl tbody tr').length")
             headers_text = await cdp.evaluate("document.querySelector('.tbl thead').textContent")
             assert "ساخت کانفیگ (پنل)" in headers_text and "عملیات" in headers_text, headers_text
+            await cdp.evaluate("__themeAudit('dark')")
             await cdp.screenshot(shots / "09_orders.png")
             print("✓ تب سفارش‌ها; تعداد ردیف‌ها:", orders_rows)
 
@@ -695,6 +898,7 @@ async def run():
               return true;
             })()""" % refund_tx_id)
             await cdp.wait_for("!!document.querySelector('#order-refund-submit') && document.querySelector('.modal h3').textContent.includes('عدم ارسال و بازگشت وجه سفارش #%s')" % refund_tx_id)
+            await cdp.evaluate("__themeAudit('dark')")
             await cdp.evaluate(SET_VALUE_JS)
             await cdp.evaluate("__setValue('#order-refund-reason-input', 'لغو آزمایشی مرورگر')")
             await cdp.evaluate("document.querySelector('#order-refund-submit').click()")
@@ -736,6 +940,50 @@ async def run():
             assert overflow_settings, "settings tab should not overflow horizontally on mobile"
             await cdp.send("Emulation.setDeviceMetricsOverride", {"width": 1360, "height": 950, "deviceScaleFactor": 1, "mobile": False})
 
+            # ---------- 7.5) Light theme sweep across every tab ----------
+            await cdp.evaluate("""(() => {
+              const b = document.querySelector('.topbar .theme-toggle');
+              for (let i = 0; i < 3 && window.AdminTheme.getMode() !== 'light'; i++) b.click();
+              return {mode: window.AdminTheme.getMode(), theme: document.documentElement.dataset.theme};
+            })()""")
+            await cdp.wait_for("document.documentElement.dataset.theme === 'light' && document.documentElement.dataset.themeMode === 'light'")
+            await asyncio.sleep(0.3)
+            light_tabs = [
+                ("overview", "!!document.querySelector('.stats-grid')"),
+                ("menu", "document.querySelectorAll('#menu-tree .tree-row').length >= 16"),
+                ("texts", "document.querySelectorAll('.text-card').length >= 18"),
+                ("users", "document.querySelectorAll('.tbl tbody tr').length >= 3"),
+                ("orders", "document.querySelectorAll('.tbl tbody tr').length >= 5"),
+                ("wallet", "document.querySelector('#content').textContent.includes('دفتر تراکنش‌های کیف پول')"),
+                ("plans", "document.querySelectorAll('.plan-card').length >= 6"),
+                ("discounts", "document.querySelector('#content').textContent.includes('کدهای تخفیف')"),
+                ("broadcast", "!!document.querySelector('#bc-text')"),
+                ("settings", "!!document.querySelector('#set-save-trial') && !!document.querySelector('#membership-settings-card')"),
+                ("panel", "!!document.querySelector('#panel-url')"),
+            ]
+            for tab_id, wait_expr in light_tabs:
+                await cdp.evaluate("document.querySelector('.tab[data-tab=%s]').click()" % tab_id)
+                await cdp.wait_for("!document.querySelector('#content .loading') && (%s)" % wait_expr)
+                await asyncio.sleep(0.12)
+                audit = await cdp.evaluate("__themeAudit('light')")
+                assert audit["theme"] == "light", (tab_id, audit)
+            await cdp.evaluate("document.querySelector('.tab[data-tab=overview]').click()")
+            await cdp.wait_for("!!document.querySelector('.stats-grid')")
+            await cdp.screenshot(shots / "02_dashboard_light.png")
+            await cdp.evaluate("document.querySelector('.tab[data-tab=settings]').click()")
+            await cdp.wait_for("!!document.querySelector('#membership-settings-card')")
+            await cdp.evaluate("document.querySelector('#membership-settings-card').scrollIntoView()")
+            await cdp.screenshot(shots / "10g_settings_membership_light.png")
+            print("✓ پوسته روشن: بررسی کنتراست و نبود جعبه‌های تیره در همه %d تب پنل" % len(light_tabs))
+            # بازگشت به پوسته تیره پیش از خروج (برای بررسی پایداری روی صفحه ورود)
+            await cdp.evaluate("""(() => {
+              const b = document.querySelector('.topbar .theme-toggle');
+              for (let i = 0; i < 3 && window.AdminTheme.getMode() !== 'dark'; i++) b.click();
+              return window.AdminTheme.getMode();
+            })()""")
+            await cdp.wait_for("document.documentElement.dataset.theme === 'dark' && document.documentElement.dataset.themeMode === 'dark'")
+            await asyncio.sleep(0.3)
+
             # ---------- 8) Verify persisted state through API from the browser session ----------
             api_state = await cdp.evaluate("""(async () => {
               const st = await (await fetch('/admin/api/auth/status')).json();
@@ -771,8 +1019,20 @@ async def run():
             # ---------- 9) Logout ----------
             await cdp.evaluate("__clickText('.topbar button', 'خروج')")
             await cdp.wait_for("!!document.querySelector('.auth-card') && document.querySelector('.auth-card h1').textContent.includes('ورود')")
+            audit = await cdp.evaluate("__themeAudit('dark')")
+            assert audit["theme"] == "dark" and audit["mode"] == "dark", audit
             await cdp.screenshot(shots / "11_login.png")
-            print("✓ خروج و بازگشت به فرم ورود")
+            # پوسته روی صفحه ورود هم پس از خروج حفظ شده؛ تغییر به روشن و بررسی کنتراست
+            await cdp.evaluate("""(() => {
+              const b = document.querySelector('.theme-fab');
+              for (let i = 0; i < 3 && window.AdminTheme.getMode() !== 'light'; i++) b.click();
+              return window.AdminTheme.getMode();
+            })()""")
+            await cdp.wait_for("document.documentElement.dataset.theme === 'light'")
+            await asyncio.sleep(0.3)
+            await cdp.evaluate("__themeAudit('light')")
+            await cdp.screenshot(shots / "11_login_light.png")
+            print("✓ خروج و بازگشت به فرم ورود; پایداری پوسته تیره و بررسی پوسته روشن صفحه ورود")
 
             if cdp.errors:
                 print("!! خطاهای جاوااسکریپت در مرورگر:")

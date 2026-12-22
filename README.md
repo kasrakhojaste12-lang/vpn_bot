@@ -91,6 +91,63 @@ to generate the QR code image sent to customers with their subscription link.
 - Each admin send is wrapped separately so a blocked admin (or any Telegram error) is
   only logged and never breaks the user's `/start` flow.
 
+### Dark theme for the web admin panel
+- The panel supports **three theme modes**: **light**, **dark**, and **auto** (default;
+  follows the operating system's `prefers-color-scheme`).
+- A **theme toggle** (☀️ / 🌙 / 🌓) is available in the panel header and on the login
+  page. Clicking cycles `auto → light → dark → auto`; the choice is saved in
+  `localStorage` (`vpn_admin_theme`) and persists across pages, reloads, logout and
+  future sessions.
+- `admin_panel/static/theme.js` is loaded in `<head>` **before** the stylesheet and runs
+  before the first paint, so the correct theme is applied without a white flash (and the
+  CSP remains `script-src 'self'`).
+- All colors come from CSS custom properties (`admin_panel/static/admin.css`) with a full
+  dark token set; inputs, selects, tables, buttons, badges, modals, alerts, toasts, login
+  page, menu live-preview and native `color-scheme` (dropdowns/date pickers) are themed.
+  Vazirmatn font, RTL layout and responsive behavior are unchanged.
+
+### Mandatory channel membership («عضویت اجباری در کانال»)
+- When enabled from the admin panel, non-admin users must join **all** configured
+  channels before using any bot feature. On `/start` the bot sends the normal welcome
+  message, then the join notice with one URL button per channel
+  (default `📢 عضویت در کانال`) and a `✅ عضو شدم` callback button.
+- Pressing `✅ عضو شدم` calls Telegram `getChatMember`; statuses `member`,
+  `administrator`, and `creator` are accepted. If the user is not a member, the bot shows
+  the not-joined alert, keeps the join buttons and does **not** open the menu. Once
+  verified, the success message is shown and the main menu opens.
+- Until verified, **every** message/command/button/callback (`/buy`, `/services`,
+  `/wallet`, `/support`, `/cancel`, menu buttons, purchase/trial/wallet callbacks and
+  Mini App API calls) is blocked by a global outer middleware and returns the short
+  blocked text plus the join prompt again. Admins in `ADMIN_IDS` are never blocked;
+  `/start` and the `✅ عضو شدم` callback bypass the gate; broadcast/system notifications
+  are outbound and unaffected.
+- Membership results are cached in memory per user for **60 seconds**
+  (optional config attribute `MEMBERSHIP_CACHE_TTL_SECONDS`, default 60) to avoid calling Telegram
+  on every tap; `✅ عضو شدم` and `/start` always force a fresh check. If a user leaves the
+  channel, they are blocked again after the cache expires.
+- **Error safety**: if `getChatMember` fails (bot not channel admin, wrong ID, missing
+  rights, Telegram 429/API error), the error is logged, admins are notified once per
+  30 minutes, and the configurable **«اجازه دادن به کاربران هنگام خطای بررسی عضویت»**
+  toggle (default **on**) controls whether users stay allowed (shop never goes down) or
+  are blocked. Telegram 429 (`TelegramRetryAfter`) is retried up to 3 attempts with
+  capped wait time before falling back.
+- All user-facing texts and button labels are editable in **متن‌ها**:
+  `membership_join_notice_text`, `membership_btn_join`, `membership_btn_check`,
+  `membership_not_joined_text`, `membership_success_text`, `membership_blocked_text`.
+  Defaults match the exact requested Persian texts.
+- Admin panel → **تنظیمات** → **«عضویت اجباری در کانال»**:
+  - enable/disable switch (default off until configured; enabling requires at least one
+    valid channel),
+  - channel list (channel numeric ID or `@username`, join/invite URL, optional button
+    label; multiple channels supported; duplicates/invalid IDs/URLs rejected),
+  - **«🧪 تست وضعیت ربات در کانال»** button (`POST /admin/api/membership/test`) reporting
+    for each channel whether the bot is admin, can read members, member count and clear
+    error text (wrong channel ID, bot not admin, not a member, etc.),
+  - verified-user counter (`GET/PUT /admin/api/settings` → `membership`).
+- Database migration: safe idempotent columns `users.membership_verified` and
+  `users.membership_verified_at` are added with `_ensure_column` on startup; existing
+  rows are preserved.
+
 ### Payment approval / rejection notifications
 - **Top-up (charge) approval** — via the Telegram admin flow, Mini App admin or the web panel
   — credits the wallet atomically and sends the customer the editable
@@ -608,7 +665,7 @@ Tabs (Persian RTL UI):
 | **کدهای تخفیف** | Discount code CRUD (code/percent/total limit/per-user limit/expiry/plan restrictions/active), enable-disable toggle, per-code stats and users/usage modal |
 | **پیام همگانی** | Compose broadcast (HTML/MarkdownV2/plain, optional photo upload), audience selector, preview with recipient count, confirmation step, live progress, final report (sent/failed/blocked) and history |
 | **کیف پول و بازپرداخت** | Refund candidates (charged-but-undelivered orders) with confirmation + wallet ledger (`wallet_ledger`) filterable by user, with balance/held/available summary |
-| **تنظیمات** | New-user admin notification toggle + editable text; **حالت تایید خودکار سفارش‌ها** toggle, scope (`wallet`/`wallet_receipt`/`all` with warning), max amount, daily per-user limit; service low-volume/near-expiry/ended notification toggles, thresholds and message key list; free-trial toggle, data amount, duration, connection/device limit, HWID note and trial-users list with dates |
+| **تنظیمات** | New-user admin notification toggle + editable text; **حالت تایید خودکار سفارش‌ها** toggle, scope (`wallet`/`wallet_receipt`/`all` with warning), max amount, daily per-user limit; **عضویت اجباری در کانال** switch, channel list (ID/@username + join URL + optional label), allow-on-error fallback, test bot-in-channel status, verified-user count; service low-volume/near-expiry/ended notification toggles, thresholds and message key list; free-trial toggle, data amount, duration, connection/device limit, HWID note and trial-users list with dates |
 | **پنل PasarGuard** | Panel URL/credentials/group settings, fetch groups from panel, «تست اتصال», reset overrides to `.env` |
 
 ### Full menu tree — how the bot builds sub-buttons
@@ -715,6 +772,42 @@ alternative** — both selectable from the color picker.
 - New `/help` command answers with the editable `help_text`.
 
 ---
+
+## 3.5 Mandatory channel membership — setup steps
+
+1. **Create/choose the channel** and make the **bot an administrator**:
+   - Open the channel → **Manage Channel → Administrators → Add Admin** → search your
+     bot username (e.g. `@YourBot`) → add it and save.
+   - Admin status is required for `getChatMember` to work. The bot does not need posting
+     rights; to verify reading members, grant the admin rights requested by Telegram
+     (or at minimum keep it as an administrator). If the bot is not an admin, the panel
+     «تست» button reports it and, while the failure is active, the fallback setting
+     (default: allow users) keeps the shop available.
+2. **Get the channel ID**:
+   - Public channel: you can use its username directly, e.g. `@my_channel`, and the join
+     URL `https://t.me/my_channel`.
+   - Private channel or numeric ID: use the numeric ID starting with `-100...` (e.g.
+     `-1001234567890`) as the channel ID and the invite link
+     (`https://t.me/+...`) as the join URL. Ways to find the numeric ID: add a temporary
+     channel-ID helper bot such as `@getidsbot` / `@RawDataBot` to the channel, forward a
+     channel post to `@userinfobot`, or use Telegram Web/Desktop inspection tools. Remove
+     the helper bot afterwards.
+3. **Configure in the panel**: open `/admin/` → **تنظیمات** →
+   **«عضویت اجباری در کانال»**:
+   - enter the channel ID / `@username` and the join/invite URL (one row per channel;
+     «＋ افزودن کانال» adds more; all channels are required for the user),
+   - keep **«اجازه دادن به کاربران هنگام خطای بررسی عضویت»** enabled (recommended) so a
+     Telegram/API error never locks out customers by accident,
+   - click **«🧪 تست وضعیت ربات در کانال»** and confirm the result says the bot is admin
+     and can read members,
+   - enable **«فعال بودن عضویت اجباری»**, click **«ذخیره تنظیمات عضویت اجباری»**.
+4. **Optional**: edit the notice/blocked/success/not-joined texts and the two button
+   labels in **متن‌ها** (keys listed above). Changes apply without restarting the bot.
+5. **Verify in Telegram**: send `/start` as a non-admin non-member → welcome + join
+   notice buttons; try `/buy` or a menu button → blocked message + join prompt;
+   click `✅ عضو شدم` before joining → not-joined alert; join the channel and click
+   `✅ عضو شدم` → success + main menu; features now work. Admins are always allowed.
+   Leaving the channel blocks the user again after at most the 60-second cache.
 
 ## 4. PasarGuard panel integration
 
@@ -1046,13 +1139,24 @@ Covers:
   with buttons removed, customer refund message with buy-again button; bot admin toggle
   persistence 🟢/🔴 and non-admin rejection for toggle/approve/retry/refund callbacks;
   web settings validation/auth/CSRF and `/transactions` history + `/orders/{id}/refund`.
-- **Runtime test count: 131 tests (`python -m unittest discover -s tests -t .`), all passing.**
+- **Runtime test count: 147 tests (`python -m unittest discover -s tests -t .`), all passing.**
+  The mandatory-membership tests cover default-off behavior, `/start` welcome + join
+  buttons, blocking all commands/menu callbacks/purchases before verification, the
+  not-joined/success/verified flow, multi-channel/all-required buttons, admin exemption,
+  60-second cache + leave-channel re-block + force refresh, fallback allow/block with
+  rate-limited admin alerts, Telegram 429 retries/exhaustion, Mini App API blocking,
+  editable texts, admin API validation/CSRF/auth, test endpoint statuses, and safe
+  idempotent DB migration. The browser E2E also verifies light/dark/auto theme
+  persistence and contrast on every panel tab + login page, and the membership settings
+  card (validation, bot-in-channel test, save).
 
 Optional real-browser UI test (headless Chrome/Edge via DevTools protocol, takes
 screenshots; skipped if no browser is found). It verifies the self-hosted Vazirmatn font
 is loaded, the interactive preview navigation (including plan summary and Back),
 adding a sub-button and sub-sub-button under «خرید سرویس», renaming/recoloring an
-existing sub-button, reordering, deleting with confirmation, and mobile layout:
+existing sub-button, reordering, deleting with confirmation, mobile layout, the
+light/dark/auto theme toggle on login and all panel tabs (including contrast and
+no-white-box checks), and the mandatory-membership settings card:
 
 ```bash
 python tests/browser_e2e.py
@@ -1077,6 +1181,7 @@ vpn_bot/
 │                               #      extension rule, «سرویس‌های من» live view
 ├── service_notifications.py    # periodic low-volume / near-expiry notification job
 ├── trial.py                    # free-trial settings + atomic PasarGuard trial provisioning
+├── membership.py               # mandatory channel membership gate, cache, 429 retry, fallback, test
 ├── discounts.py               # discount code validation/reservation policy helpers
 ├── broadcast.py               # rate-limited background broadcast queue worker + audience
 ├── webapp.py                   # aiohttp app: Mini App API + mounts admin panel
@@ -1086,10 +1191,11 @@ vpn_bot/
 │   ├── auth.py                 # PBKDF2 hashing, sessions, env sync
 │   ├── routes.py               # /admin API + auth/CSRF/security middleware
 │   ├── manage.py               # CLI: hash | set-admin | list-admins
-│   └── static/                 # index.html, admin.css, admin.js (Persian RTL SPA)
+│   └── static/                 # index.html, theme.js, admin.css, admin.js (Persian RTL SPA)
 │       └── fonts/              # self-hosted Vazirmatn woff2 (400/500/600/700) + OFL.txt
 ├── handlers/
 │   ├── dynamic_handlers.py     # NEW: dynamic menu callbacks & back navigation
+│   ├── membership_handlers.py  # «✅ عضو شدم» callback handler
 │   ├── common_handlers.py      # slash commands (/start /buy /services /wallet /support
 │   │                           # /cancel) + set_my_commands registration
 │   ├── user_handlers.py, wallet_handlers.py, purchase_handlers.py,
@@ -1105,6 +1211,7 @@ vpn_bot/
 │   ├── test_new_user_notify.py, test_payment_notifications.py
 │   ├── test_service_notifications.py
 │   ├── test_trial.py           # free-trial flow, atomic claim, settings/list API tests
+│   ├── test_membership.py      # membership gate bot/middleware/API/test-endpoint/migration tests
 │   ├── mock_pasarguard.py      # local mock PasarGuard API server for tests
 │   └── browser_e2e.py          # optional headless-browser UI test
 ├── Dockerfile, docker-compose.yml

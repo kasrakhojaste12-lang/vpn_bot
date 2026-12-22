@@ -17,7 +17,7 @@ import config
 import broadcast
 from config import BOT_TOKEN
 from database import init_db
-from middlewares import BanCheckMiddleware
+from middlewares import BanCheckMiddleware, MembershipGateMiddleware
 from webapp import start_webapp
 
 # هندلرها
@@ -29,6 +29,7 @@ from handlers import (
     referral_handlers,
     common_handlers,
     dynamic_handlers,
+    membership_handlers,
     trial_handlers,
 )
 
@@ -67,6 +68,9 @@ async def main():
     # ثبت میان‌افزار بررسی بن (روی همه پیام‌ها و کال‌بک‌ها)
     dp.message.middleware(BanCheckMiddleware())
     dp.callback_query.middleware(BanCheckMiddleware())
+    # میان‌افزار عضویت اجباری کانال (خاموش به‌صورت پیش‌فرض تا زمان تنظیم در پنل)
+    dp.message.outer_middleware(MembershipGateMiddleware())
+    dp.callback_query.outer_middleware(MembershipGateMiddleware())
 
     # ثبت منوی دستورات "/" تلگرام از روی متن‌های قابل ویرایش (set_my_commands)
     await common_handlers.register_bot_commands(bot)
@@ -75,6 +79,7 @@ async def main():
     # ابتدا روتر دستورات (/start /buy /services /wallet /support /cancel) تا در هر وضعیتی
     # دستور را بگیرد و به‌عنوان متن ورودی جریان FSM تفسیر نشود.
     dp.include_router(common_handlers.router)
+    dp.include_router(membership_handlers.router)
     dp.include_router(dynamic_handlers.router)  # منوی داینامیک (پنل مدیریت وب)
     dp.include_router(admin_handlers.router)
     dp.include_router(referral_handlers.router)

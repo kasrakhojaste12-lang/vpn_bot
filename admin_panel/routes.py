@@ -34,6 +34,7 @@ import broadcast
 import config
 import database as db
 import discounts
+import membership
 import menu_service
 import pasarguard
 from pasarguard import PasarGuardError
@@ -819,6 +820,13 @@ async def _settings_payload() -> dict:
         "trial_text_keys": sorted(
             k for k in get_default_texts().keys() if k.startswith("trial_")
         ),
+        "membership": {
+            **(await membership.get_settings()),
+            "verified_count": await db.get_membership_verified_count(),
+            "cache_ttl_seconds": int(membership.CACHE_TTL_SECONDS),
+            "max_channels": membership.MAX_CHANNELS,
+            "text_keys": list(membership.TEXT_KEYS),
+        },
     }
 
 
@@ -864,6 +872,50 @@ def _coerce_float_value(value, min_value: float, max_value: float) -> float:
     return num
 
 
+def _validate_membership_channels(raw_channels) -> tuple[list[dict], list[str]]:
+    """اعتبارسنجی لیست کانال‌های عضویت اجباری (ورودی پنل)."""
+    errors: list[str] = []
+    channels: list[dict] = []
+    if not isinstance(raw_channels, list):
+        return [], ["ساختار لیست کانال‌ها نامعتبر است."]
+    if len(raw_channels) > membership.MAX_CHANNELS:
+        errors.append(f"حداکثر {membership.MAX_CHANNELS} کانال قابل تنظیم است.")
+    seen: set[str] = set()
+    for idx, item in enumerate(raw_channels, start=1):
+        if not isinstance(item, dict):
+            errors.append(f"کانال {idx}: ساختار نامعتبر است.")
+            continue
+        raw_chat = item.get("chat_id") if item.get("chat_id") is not None else item.get("channel_id", "")
+        raw_url = (
+            item.get("join_url") if item.get("join_url") is not None
+            else (item.get("url") if item.get("url") is not None else item.get("link", ""))
+        )
+        raw_label = item.get("label")
+        chat_id = _sanitize_text(str(raw_chat or "")).strip()
+        join_url = _sanitize_text(str(raw_url or "")).strip()
+        label = _sanitize_text(str(raw_label or "")).replace("\n", " ").replace("\t", " ").strip()
+        if not chat_id and not join_url and not label:
+            continue  # ردیف خالی
+        if not chat_id:
+            errors.append(f"کانال {idx}: شناسه کانال را وارد کنید.")
+        elif not membership.is_valid_channel_id(chat_id):
+            errors.append(f"کانال {idx}: شناسه باید عددی (مثل -1001234567890) یا @username باشد.")
+        if not join_url:
+            errors.append(f"کانال {idx}: لینک عضویت را وارد کنید.")
+        elif not membership.is_valid_join_url(join_url):
+            errors.append(f"کانال {idx}: لینک عضویت باید با http:// یا https:// شروع شود و فاصله نداشته باشد.")
+        if len(label) > membership.LABEL_MAX_LEN:
+            errors.append(f"کانال {idx}: برچسب دکمه حداکثر {membership.LABEL_MAX_LEN} نویسه است.")
+        key = chat_id.lower()
+        if chat_id and key in seen:
+            errors.append(f"کانال {idx}: شناسه کانال تکراری است.")
+        if chat_id:
+            seen.add(key)
+        if chat_id and join_url:
+            channels.append({"chat_id": chat_id, "join_url": join_url, "label": label[:membership.LABEL_MAX_LEN]})
+    return channels, errors
+
+
 async def api_settings_get(request: web.Request) -> web.Response:
     return web.json_response(await _settings_payload())
 
@@ -876,6 +928,7 @@ async def api_settings_update(request: web.Request) -> web.Response:
     service_updates: dict = {}
     trial_updates: dict = {}
     auto_approve_updates: dict = {}
+    membership_updates: dict = {}
     if "new_user_notify" in data:
         try:
             new_enabled = _coerce_bool_value(data["new_user_notify"])
@@ -997,6 +1050,36 @@ async def api_settings_update(request: web.Request) -> web.Response:
                 except ValueError:
                     errors["trial.connection_limit"] = "محدودیت دستگاه باید عدد صحیح بین ۰ تا ۱۰۰ باشد (۰ = نامحدود)."
 
+    if "membership" in data:
+        raw_ms = data["membership"]
+        if not isinstance(raw_ms, dict):
+            errors["membership"] = "ساختار تنظیمات عضویت اجباری نامعتبر است."
+        else:
+            if "enabled" in raw_ms:
+                try:
+                    membership_updates["enabled"] = _coerce_bool_value(raw_ms["enabled"])
+                except ValueError:
+                    errors["membership.enabled"] = "مقدار روشن/خاموش نامعتبر است."
+            if "allow_on_error" in raw_ms:
+                try:
+                    membership_updates["allow_on_error"] = _coerce_bool_value(raw_ms["allow_on_error"])
+                except ValueError:
+                    errors["membership.allow_on_error"] = "مقدار روشن/خاموش نامعتبر است."
+            if "channels" in raw_ms:
+                channels, channel_errors = _validate_membership_channels(raw_ms["channels"])
+                if channel_errors:
+                    errors["membership.channels"] = " ".join(channel_errors)
+                else:
+                    membership_updates["channels"] = channels
+            if not any(k.startswith("membership.") for k in errors):
+                current_ms = await membership.get_settings()
+                effective_enabled = membership_updates.get("enabled", current_ms["enabled"])
+                effective_channels = membership_updates.get("channels", current_ms["channels"])
+                if effective_enabled and not effective_channels:
+                    errors["membership.channels"] = (
+                        "برای فعال‌سازی عضویت اجباری، حداقل یک کانال معتبر با شناسه و لینک عضویت تنظیم کنید."
+                    )
+
     if errors:
         raise ApiError("ورودی نامعتبر است.", 400, errors)
 
@@ -1013,13 +1096,46 @@ async def api_settings_update(request: web.Request) -> web.Response:
         await trial.save_settings(trial_updates)
     if auto_approve_updates:
         await auto_approval.save_settings(auto_approve_updates)
+    if membership_updates:
+        await membership.save_settings(membership_updates)
     logger.info(
         "تنظیمات اعلان‌ها ذخیره شد (new_user=%s, text_changed=%s, service_fields=%s, "
-        "trial_fields=%s, auto_approve_fields=%s)",
+        "trial_fields=%s, auto_approve_fields=%s, membership_fields=%s)",
         new_enabled, new_text is not None, sorted(service_updates.keys()),
         sorted(trial_updates.keys()), sorted(auto_approve_updates.keys()),
+        sorted(membership_updates.keys()),
     )
     return web.json_response({"ok": True, **(await _settings_payload())})
+
+
+async def api_membership_test(request: web.Request) -> web.Response:
+    """تست وضعیت ربات در کانال‌ها (ادمین بودن و امکان خواندن اعضا)."""
+    data = await read_json(request)
+    channels: list[str] = []
+    if "channels" in data and data.get("channels") is not None:
+        raw_channels = data.get("channels")
+        if not isinstance(raw_channels, list):
+            raise ApiError("لیست کانال‌ها نامعتبر است.", 400, {"channels": "لیست کانال‌ها نامعتبر است."})
+        for item in raw_channels:
+            if isinstance(item, dict):
+                raw_chat = item.get("chat_id") if item.get("chat_id") is not None else item.get("channel_id", "")
+            else:
+                raw_chat = item
+            chat_id = _sanitize_text(str(raw_chat or "")).strip()
+            if chat_id:
+                channels.append(chat_id)
+    else:
+        saved = await membership.get_settings()
+        channels = [ch["chat_id"] for ch in saved["channels"]]
+    if not channels:
+        raise ApiError("هیچ کانالی برای تست وجود ندارد. ابتدا شناسه کانال را وارد کنید.", 400)
+    if len(channels) > membership.MAX_CHANNELS:
+        raise ApiError(f"حداکثر {membership.MAX_CHANNELS} کانال قابل تست است.", 400)
+    bot = request.app.get("bot")
+    results = []
+    for chat_id in channels:
+        results.append(await membership.test_channel_status(bot, chat_id))
+    return web.json_response({"ok": all(r.get("ok") for r in results), "results": results})
 
 
 async def api_trials_list(request: web.Request) -> web.Response:
@@ -2137,6 +2253,7 @@ def register_admin_routes(app: web.Application) -> None:
     # Settings
     router.add_get("/admin/api/settings", api_settings_get)
     router.add_put("/admin/api/settings", api_settings_update)
+    router.add_post("/admin/api/membership/test", api_membership_test)
     router.add_get("/admin/api/trials", api_trials_list)
 
     # Users
