@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import config
 import database as db
+import instant_delivery
 import menu_service
 import pasarguard
 import provisioning
@@ -239,6 +240,7 @@ class PaymentNotificationPanelApiTests(FeatureBotTestBase):
 class DirectPurchaseNoDuplicateMessageTests(FeatureBotTestBase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
+        await instant_delivery.save_settings({"enabled": False})
         self.mock = MockPasarguardServer()
         await self.mock.start()
         self.state = self.mock.state

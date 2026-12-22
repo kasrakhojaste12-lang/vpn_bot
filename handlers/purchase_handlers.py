@@ -6,6 +6,8 @@
 - ارسال کانفیگ توسط ادمین (تحویل دستی)
 """
 import html
+import time
+import uuid
 
 from aiogram import Router, F, Bot
 from aiogram.fsm.context import FSMContext
@@ -13,6 +15,7 @@ from aiogram.types import CallbackQuery, Message, InlineKeyboardButton, InlineKe
 
 import database as db
 import discounts
+import instant_delivery
 import menu_service
 from config import format_toman
 from callback_data import (
@@ -35,6 +38,65 @@ from filters import IsAdmin
 import services
 
 router = Router(name="purchase_handlers")
+
+# توکن‌های idempotency برای صفحه تأیید خرید و دکمه‌های تمدید (جلوگیری از double-tap)
+_CONFIRM_INTENTS: dict[tuple[int, int | None, str], dict] = {}
+_RENEW_INTENTS: dict[tuple[int, int | None, int], dict] = {}
+_RENEW_INTENT_TTL_SECONDS = 120.0
+
+
+def _confirm_intent_key(user_id: int, message_id: int | None, plan_key: str):
+    return (int(user_id), int(message_id) if message_id is not None else None, str(plan_key))
+
+
+def _reset_confirm_intent(user_id: int, message_id: int | None, plan_key: str) -> dict:
+    if len(_CONFIRM_INTENTS) > 2000:
+        _CONFIRM_INTENTS.clear()
+    entry = {
+        "token": f"bot-buy:{uuid.uuid4().hex}",
+        "created": time.monotonic(),
+        "result_tx_id": None,
+    }
+    _CONFIRM_INTENTS[_confirm_intent_key(user_id, message_id, plan_key)] = entry
+    return entry
+
+
+def _get_confirm_intent(user_id: int, message_id: int | None, plan_key: str) -> dict:
+    key = _confirm_intent_key(user_id, message_id, plan_key)
+    entry = _CONFIRM_INTENTS.get(key)
+    if entry is None:
+        # دکمه قدیمی پس از ری‌استارت/بدون state: کلید ثابت برای همان پیام/پلن
+        suffix = f"msg{message_id}" if message_id is not None else uuid.uuid4().hex
+        entry = {
+            "token": f"bot-buy:legacy:{user_id}:{plan_key}:{suffix}",
+            "created": time.monotonic(),
+            "result_tx_id": None,
+        }
+        _CONFIRM_INTENTS[key] = entry
+    return entry
+
+
+def _clear_renew_intents(user_id: int, message_id: int | None) -> None:
+    uid = int(user_id)
+    mid = int(message_id) if message_id is not None else None
+    for key in [k for k in _RENEW_INTENTS if k[0] == uid and k[1] == mid]:
+        _RENEW_INTENTS.pop(key, None)
+
+
+def _get_renew_intent(user_id: int, message_id: int | None, old_tx_id: int) -> dict:
+    key = (int(user_id), int(message_id) if message_id is not None else None, int(old_tx_id))
+    now = time.monotonic()
+    entry = _RENEW_INTENTS.get(key)
+    if entry is None or now - float(entry.get("created") or 0) > _RENEW_INTENT_TTL_SECONDS:
+        if len(_RENEW_INTENTS) > 2000:
+            _RENEW_INTENTS.clear()
+        entry = {
+            "token": f"bot-renew:{uuid.uuid4().hex}",
+            "created": now,
+            "result_tx_id": None,
+        }
+        _RENEW_INTENTS[key] = entry
+    return entry
 
 
 async def _clear_purchase_state(state: FSMContext | None, user_id: int | None,
@@ -83,6 +145,9 @@ async def _show_purchase_screen(bot: Bot, state: FSMContext | None, fallback_mes
             confirm_chat_id=int(sent.chat.id) if getattr(sent, "chat", None) else chat_id,
             confirm_message_id=int(sent.message_id),
         )
+        plan_key = data.get("plan_key")
+        if plan_key and user_id is not None:
+            _reset_confirm_intent(int(user_id), int(sent.message_id), str(plan_key))
 
 
 # ===================== نمایش دسته‌بندی‌های سرویس (مسیر قدیمی) =====================
@@ -136,6 +201,7 @@ async def cb_plan_selected(callback: CallbackQuery, callback_data: PlanCallback,
         confirm_chat_id=chat_id,
         confirm_message_id=message_id,
     )
+    _reset_confirm_intent(callback.from_user.id, message_id, str(plan["plan_key"]))
     text, markup = await menu_service.confirm_purchase_view(plan, balance)
     await callback.message.edit_text(text, reply_markup=markup)
     await callback.answer()
@@ -202,6 +268,7 @@ async def cb_discount_back(callback: CallbackQuery, callback_data: DiscountBackC
         confirm_chat_id=chat_id,
         confirm_message_id=message_id,
     )
+    _reset_confirm_intent(callback.from_user.id, message_id, plan_key)
     user = await db.get_user(callback.from_user.id)
     balance = user["wallet_balance"] if user else 0
     text, markup = await menu_service.confirm_purchase_view(plan, balance, discount=discount)
@@ -234,6 +301,7 @@ async def cb_discount_remove(callback: CallbackQuery, callback_data: DiscountRem
         confirm_chat_id=chat_id,
         confirm_message_id=message_id,
     )
+    _reset_confirm_intent(callback.from_user.id, message_id, plan_key)
     user = await db.get_user(callback.from_user.id)
     balance = user["wallet_balance"] if user else 0
     text, markup = await menu_service.confirm_purchase_view(plan, balance)
@@ -296,8 +364,16 @@ async def cb_confirm_purchase(callback: CallbackQuery, callback_data: ConfirmPur
 
 async def _process_purchase(callback: CallbackQuery, plan_key: str, bot: Bot,
                             state: FSMContext | None = None):
-    """خرید از کیف پول (منطق اصلی در services.buy_plan است)"""
+    """خرید از کیف پول (منطق اصلی در services.buy_plan_detailed است)."""
     user_id = callback.from_user.id
+    message = getattr(callback, "message", None)
+    message_id = getattr(message, "message_id", None) if message is not None else None
+    intent = _get_confirm_intent(user_id, message_id, plan_key)
+    # کلیک تکراری روی همان صفحه تأیید (double-tap یا دکمه قدیمی) → سفارش دوم ساخته نمی‌شود
+    if intent.get("result_tx_id"):
+        await callback.answer("این خرید قبلاً ثبت شده است.")
+        return
+
     data = {}
     if state is not None:
         try:
@@ -310,8 +386,9 @@ async def _process_purchase(callback: CallbackQuery, plan_key: str, bot: Bot,
         discount = data.get("discount")
 
     try:
-        tx_id = await services.buy_plan(
-            bot, user_id, plan_key, callback.from_user.username, discount=discount,
+        result = await services.buy_plan_detailed(
+            bot, user_id, plan_key, callback.from_user.username,
+            discount=discount, idempotency_key=intent["token"],
         )
     except services.InsufficientBalance as e:
         await _clear_purchase_state(state, user_id, release=True)
@@ -344,6 +421,13 @@ async def _process_purchase(callback: CallbackQuery, plan_key: str, bot: Bot,
         await callback.answer(str(e), show_alert=True)
         return
 
+    tx_id = int(result["tx_id"])
+    intent["result_tx_id"] = tx_id
+    if result.get("duplicate"):
+        # درخواست همزمان/تکراری؛ هندلر اول مسئول ویرایش پیام و نمایش نتیجه است
+        await callback.answer("این خرید قبلاً ثبت شده است.")
+        return
+
     if state is not None:
         other_discount = data.get("discount") if (
             isinstance(data.get("discount"), dict) and data.get("plan_key") != plan_key
@@ -355,8 +439,18 @@ async def _process_purchase(callback: CallbackQuery, plan_key: str, bot: Bot,
         except Exception:
             pass
 
+    tx = await db.get_transaction(tx_id)
+    if tx and str(tx.get("approval_mode") or "") == instant_delivery.APPROVAL_MODE:
+        text_key = (
+            "purchase_instant_success_text"
+            if tx.get("status") in ("provisioned", "delivered")
+            else "purchase_instant_pending_text"
+        )
+        text = await menu_service.text(text_key, tx_id=tx_id)
+    else:
+        text = await menu_service.text("purchase_success_text", tx_id=tx_id)
     await callback.message.edit_text(
-        await menu_service.text("purchase_success_text", tx_id=tx_id),
+        text,
         reply_markup=await menu_service.back_to_main_markup(),
     )
     await callback.answer()
@@ -366,6 +460,10 @@ async def _process_purchase(callback: CallbackQuery, plan_key: str, bot: Bot,
 
 @router.callback_query(F.data == "menu_renew")
 async def cb_renew_list(callback: CallbackQuery):
+    _clear_renew_intents(
+        callback.from_user.id,
+        getattr(getattr(callback, "message", None), "message_id", None),
+    )
     purchases = await db.get_user_purchases(callback.from_user.id)
 
     if not purchases:
@@ -400,10 +498,17 @@ async def cb_renew_selected(callback: CallbackQuery, callback_data: MyServiceRen
 
 
 async def _perform_renew(callback: CallbackQuery, bot: Bot, tx_id: int) -> None:
-    # services.renew_plan مالکیت سرویس را بررسی می‌کند (هر کاربر فقط سرویس خودش)
+    # services.renew_plan_detailed مالکیت سرویس را بررسی می‌کند (هر کاربر فقط سرویس خودش)
+    message = getattr(callback, "message", None)
+    message_id = getattr(message, "message_id", None) if message is not None else None
+    intent = _get_renew_intent(callback.from_user.id, message_id, tx_id)
+    if intent.get("result_tx_id"):
+        await callback.answer("این تمدید قبلاً ثبت شده است.")
+        return
     try:
-        new_tx_id = await services.renew_plan(
-            bot, callback.from_user.id, tx_id, callback.from_user.username
+        result = await services.renew_plan_detailed(
+            bot, callback.from_user.id, tx_id, callback.from_user.username,
+            idempotency_key=intent["token"],
         )
     except services.InsufficientBalance as e:
         if callback.message is not None:
@@ -417,9 +522,25 @@ async def _perform_renew(callback: CallbackQuery, bot: Bot, tx_id: int) -> None:
         await callback.answer(str(e), show_alert=True)
         return
 
+    new_tx_id = int(result["tx_id"])
+    intent["result_tx_id"] = new_tx_id
+    if result.get("duplicate"):
+        await callback.answer("این تمدید قبلاً ثبت شده است.")
+        return
+
+    tx = await db.get_transaction(new_tx_id)
+    if tx and str(tx.get("approval_mode") or "") == instant_delivery.APPROVAL_MODE:
+        text_key = (
+            "renew_instant_success_text"
+            if tx.get("status") in ("provisioned", "delivered")
+            else "renew_instant_pending_text"
+        )
+        text = await menu_service.text(text_key, tx_id=new_tx_id)
+    else:
+        text = await menu_service.text("renew_success_text", tx_id=new_tx_id)
     if callback.message is not None:
         await callback.message.edit_text(
-            await menu_service.text("renew_success_text", tx_id=new_tx_id),
+            text,
             reply_markup=await menu_service.back_to_main_markup(),
         )
     await callback.answer()

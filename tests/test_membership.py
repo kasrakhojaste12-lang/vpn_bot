@@ -19,6 +19,7 @@ from aiogram.methods import GetChatMember
 
 import config
 import database as db
+import instant_delivery
 import membership
 import menu_service
 import webapp
@@ -122,6 +123,8 @@ class MembershipBotTestBase(FeatureBotTestBase):
         )
         # اعلان کاربر جدید را خاموش می‌کنیم تا شمارش اعلان‌های ادمین دقیق باشد
         await db.set_setting(NEW_USER_NOTIFY_SETTING_KEY, "0")
+        # تست‌های این ماژول مسیر خرید/تایید قدیمی را بررسی می‌کنند (بدون پنل واقعی/ماک)
+        await instant_delivery.save_settings({"enabled": False})
 
     async def asyncTearDown(self):
         membership.reset_state()

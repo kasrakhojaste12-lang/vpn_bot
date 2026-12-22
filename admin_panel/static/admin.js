@@ -79,6 +79,7 @@
   const PAYMENT_METHOD_LABEL = { wallet: 'کیف پول', receipt: 'فیش / کارت‌به‌کارت' };
   const ORDER_EVENT_LABEL = {
     auto_approved: '🤖 تایید خودکار (auto)',
+    instant_approved: '⚡ ارسال فوری از کیف پول (instant/wallet)',
     manual_approved: '👤 تایید دستی',
     retry_started: '🔁 تلاش مجدد',
     provisioning_failed: '❌ ناموفق در ساخت',
@@ -1622,6 +1623,8 @@
     const parts = [txStatusBadge(t.status)];
     if (t.type === 'purchase' && t.approval_mode === 'auto') {
       parts.push(h('div', { style: { marginTop: '4px' } }, h('span', { class: 'badge blue' }, '🤖 خودکار (auto)')));
+    } else if (t.type === 'purchase' && t.approval_mode === 'instant') {
+      parts.push(h('div', { style: { marginTop: '4px' } }, h('span', { class: 'badge green' }, '⚡ ارسال فوری (کیف پول)')));
     } else if (t.type === 'purchase' && t.approval_mode === 'manual') {
       parts.push(h('div', { style: { marginTop: '4px' } }, h('span', { class: 'badge' }, '👤 دستی')));
     }
@@ -2476,6 +2479,78 @@
       )
     );
 
+    // ---------- ارسال فوری کانفیگ برای خرید از کیف پول ----------
+    const id = data.instant_delivery || {};
+    const idEnabled = h('input', { type: 'checkbox', id: 'set-instant-delivery-enabled' });
+    idEnabled.checked = id.enabled !== false;
+    const idStatusBadge = h('span', { class: 'badge ' + (idEnabled.checked ? 'green' : 'red'), id: 'set-instant-delivery-status' },
+      idEnabled.checked ? '🟢 روشن' : '🔴 خاموش');
+    idEnabled.addEventListener('change', () => {
+      idStatusBadge.textContent = idEnabled.checked ? '🟢 روشن' : '🔴 خاموش';
+      idStatusBadge.className = 'badge ' + (idEnabled.checked ? 'green' : 'red');
+    });
+    const idMaxAmount = mkNum(
+      'set-instant-delivery-max-amount',
+      id.max_amount ? id.max_amount : '',
+      0, 1000000000000,
+      'حداکثر مبلغ هر خرید فوری (تومان — خالی = بدون محدودیت)'
+    );
+    idMaxAmount.querySelector('input').placeholder = 'خالی = بدون محدودیت';
+    const idErr = h('div', { class: 'field-error hidden', id: 'set-instant-delivery-error' });
+    const idSave = h('button', { class: 'btn', id: 'set-save-instant-delivery', type: 'button' }, 'ذخیره تنظیمات ارسال فوری');
+    idSave.addEventListener('click', async () => {
+      idSave.disabled = true;
+      idErr.classList.add('hidden');
+      const rawMax = (idMaxAmount.querySelector('input').value || '').trim();
+      const maxAmount = rawMax === '' ? 0 : Number(rawMax);
+      const body = {
+        instant_delivery: {
+          enabled: idEnabled.checked,
+          max_amount: maxAmount,
+        },
+      };
+      try {
+        const res = await api('/settings', { method: 'PUT', body });
+        const saved = res.instant_delivery || body.instant_delivery;
+        idEnabled.checked = saved.enabled !== false;
+        idStatusBadge.textContent = idEnabled.checked ? '🟢 روشن' : '🔴 خاموش';
+        idStatusBadge.className = 'badge ' + (idEnabled.checked ? 'green' : 'red');
+        const savedMax = Number(saved.max_amount || 0);
+        idMaxAmount.querySelector('input').value = savedMax > 0 ? String(savedMax) : '';
+        toast('تنظیمات ارسال فوری کانفیگ ذخیره شد و بلافاصله اعمال می‌شود.', 'ok');
+      } catch (err) {
+        idErr.textContent = (err.fields && Object.values(err.fields).join(' ')) || err.message || 'خطا در ذخیره';
+        idErr.classList.remove('hidden');
+      } finally {
+        idSave.disabled = false;
+      }
+    });
+    const instantDeliveryCard = h('section', { class: 'card', id: 'instant-delivery-settings-card', style: { marginTop: '16px' } },
+      h('div', { class: 'card-head' },
+        h('h2', null, 'ارسال فوری کانفیگ برای خرید از کیف پول'),
+        idStatusBadge
+      ),
+      h('label', { class: 'check-row', style: { marginBottom: '12px' } },
+        idEnabled,
+        h('div', null,
+          h('strong', null, 'فعال بودن «ارسال فوری کانفیگ برای خرید از کیف پول»'),
+          h('div', { class: 'muted', style: { fontSize: '12px' } },
+            'وقتی روشن باشد، خرید از کیف پول (پس از کد تخفیف) بلافاصله در پنل PasarGuard ساخته و لینک اشتراک + QR برای کاربر ارسال می‌شود و دیگر نیازی به تایید ادمین نیست. پیش‌فرض روشن است.')
+        )
+      ),
+      h('div', { style: { display: 'flex', gap: '12px', flexWrap: 'wrap', marginBottom: '8px' } }, idMaxAmount),
+      h('div', { class: 'hint', style: { marginBottom: '10px', fontSize: '12px' } },
+        'اگر مبلغ سفارش از سقف بیشتر باشد یا این گزینه خاموش باشد، همان مسیر قبلی (حالت تایید خودکار در صورت فعال بودن، وگرنه اعلان ادمین با دکمه‌های تایید/ارسال دستی/بازگشت وجه) اجرا می‌شود. ' +
+        'پرداخت‌های فیش/کارت‌به‌کارت و شارژ کیف پول مشمول این گزینه نیستند. پول فقط پس از ساخت موفق کانفیگ از کیف پول کسر می‌شود و در صورت خطا رزرو آزاد و سفارش وارد وضعیت تلاش مجدد می‌شود.'),
+      h('div', { class: 'hint', style: { marginBottom: '8px', fontSize: '12px' } },
+        'این گزینه جدا از «حالت تایید خودکار سفارش‌ها» است؛ سفارش‌های تحویل‌شده فوری هرگز دوباره توسط حالت تایید خودکار پردازش نمی‌شوند و هر خرید فوری با نشانه instant/wallet در تاریخچه سفارش ثبت می‌شود.'),
+      idErr,
+      h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+        idSave,
+        h('button', { class: 'btn ghost', type: 'button', onClick: () => switchTab('texts') }, 'ویرایش متن‌های ارسال فوری')
+      )
+    );
+
     // ---------- اعلان‌های کمبود حجم / نزدیک انقضا ----------
     const sn = data.service_notify || {};
     const mkCheck = (id, checked, title, desc) => {
@@ -2671,7 +2746,7 @@
     );
 
     const membershipCard = buildMembershipCard(data);
-    content.replaceChildren(newUserCard, autoApproveCard, membershipCard, serviceCard, trialCard, trialListCard);
+    content.replaceChildren(newUserCard, instantDeliveryCard, autoApproveCard, membershipCard, serviceCard, trialCard, trialListCard);
   }
 
   // ===================== پلن‌ها =====================

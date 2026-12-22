@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import config
 import database as db
+import instant_delivery
 import pasarguard
 import provisioning
 import services
@@ -26,6 +27,8 @@ except ImportError:
 class WalletPanelFlowBase(FeatureBotTestBase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
+        # تست‌های این ماژول جریان هولد/تایید دستی را با تنظیمات قبلی بررسی می‌کنند
+        await instant_delivery.save_settings({"enabled": False})
         self.mock = MockPasarguardServer()
         await self.mock.start()
         self.state = self.mock.state

@@ -34,6 +34,7 @@ import broadcast
 import config
 import database as db
 import discounts
+import instant_delivery
 import membership
 import menu_service
 import pasarguard
@@ -816,6 +817,7 @@ async def _settings_payload() -> dict:
         "service_notify_interval_minutes": getattr(config, "SERVICE_NOTIFY_INTERVAL_MINUTES", 5),
         "auto_approve": await auto_approval.get_settings(),
         "auto_approve_scopes": list(auto_approval.SCOPE_OPTIONS),
+        "instant_delivery": await instant_delivery.get_settings(),
         "trial": await trial.get_settings(),
         "trial_text_keys": sorted(
             k for k in get_default_texts().keys() if k.startswith("trial_")
@@ -928,6 +930,7 @@ async def api_settings_update(request: web.Request) -> web.Response:
     service_updates: dict = {}
     trial_updates: dict = {}
     auto_approve_updates: dict = {}
+    instant_delivery_updates: dict = {}
     membership_updates: dict = {}
     if "new_user_notify" in data:
         try:
@@ -1018,6 +1021,30 @@ async def api_settings_update(request: web.Request) -> web.Response:
                         "سقف روزانه باید عدد صحیح بین ۰ تا ۱۰۰۰ باشد (۰ = بدون محدودیت)."
                     )
 
+    if "instant_delivery" in data:
+        raw_id = data["instant_delivery"]
+        if not isinstance(raw_id, dict):
+            errors["instant_delivery"] = "ساختار تنظیمات ارسال فوری کانفیگ نامعتبر است."
+        else:
+            if "enabled" in raw_id:
+                try:
+                    instant_delivery_updates["enabled"] = _coerce_bool_value(raw_id["enabled"])
+                except ValueError:
+                    errors["instant_delivery.enabled"] = "مقدار روشن/خاموش نامعتبر است."
+            if "max_amount" in raw_id:
+                raw_max = raw_id["max_amount"]
+                if raw_max is None or (isinstance(raw_max, str) and not raw_max.strip()):
+                    instant_delivery_updates["max_amount"] = 0
+                else:
+                    try:
+                        instant_delivery_updates["max_amount"] = _coerce_int_value(
+                            raw_max, 0, instant_delivery.MAX_AMOUNT_LIMIT
+                        )
+                    except ValueError:
+                        errors["instant_delivery.max_amount"] = (
+                            "سقف مبلغ باید عدد صحیح نامنفی باشد (خالی یا ۰ = بدون محدودیت)."
+                        )
+
     if "trial" in data:
         raw_trial = data["trial"]
         if not isinstance(raw_trial, dict):
@@ -1096,14 +1123,16 @@ async def api_settings_update(request: web.Request) -> web.Response:
         await trial.save_settings(trial_updates)
     if auto_approve_updates:
         await auto_approval.save_settings(auto_approve_updates)
+    if instant_delivery_updates:
+        await instant_delivery.save_settings(instant_delivery_updates)
     if membership_updates:
         await membership.save_settings(membership_updates)
     logger.info(
         "تنظیمات اعلان‌ها ذخیره شد (new_user=%s, text_changed=%s, service_fields=%s, "
-        "trial_fields=%s, auto_approve_fields=%s, membership_fields=%s)",
+        "trial_fields=%s, auto_approve_fields=%s, instant_delivery_fields=%s, membership_fields=%s)",
         new_enabled, new_text is not None, sorted(service_updates.keys()),
         sorted(trial_updates.keys()), sorted(auto_approve_updates.keys()),
-        sorted(membership_updates.keys()),
+        sorted(instant_delivery_updates.keys()), sorted(membership_updates.keys()),
     )
     return web.json_response({"ok": True, **(await _settings_payload())})
 
@@ -1207,6 +1236,7 @@ async def api_user_detail(request: web.Request) -> web.Response:
         tx["has_receipt"] = bool(tx.get("receipt_photo_id"))
         tx.pop("receipt_photo_id", None)
         tx["auto_approved"] = (str(tx.get("approval_mode") or "").lower() == "auto")
+        tx["instant_delivery"] = (str(tx.get("approval_mode") or "").lower() == "instant")
         tx["history"] = history_map.get(int(tx["id"]), [])
     return web.json_response({"user": user, "transactions": txs})
 
@@ -1253,6 +1283,7 @@ async def api_transactions_list(request: web.Request) -> web.Response:
             format_toman(int(row["refund_amount"] or 0)) if row.get("refund_amount") else None
         )
         row["auto_approved"] = (str(row.get("approval_mode") or "").lower() == "auto")
+        row["instant_delivery"] = (str(row.get("approval_mode") or "").lower() == "instant")
         row["history"] = history_map.get(int(row["id"]), [])
     return web.json_response({"transactions": rows, "total": total, "page": page, "per_page": per_page})
 

@@ -20,6 +20,7 @@ from aiohttp import web
 
 import config
 import database as db
+import instant_delivery
 import membership
 import services
 from admin_panel.routes import admin_middleware, register_admin_routes
@@ -186,9 +187,35 @@ async def api_transactions(request: web.Request):
     return web.json_response({"transactions": items})
 
 
+def _web_purchase_payload(tx: dict, *, duplicate: bool = False) -> dict:
+    tx_id = int(tx["id"])
+    amount = int(tx.get("amount") or 0)
+    return {
+        "ok": True,
+        "tx_id": tx_id,
+        "amount": amount,
+        "amount_text": format_toman(amount),
+        "status": tx.get("status"),
+        "instant": str(tx.get("approval_mode") or "") == instant_delivery.APPROVAL_MODE,
+        "duplicate": bool(duplicate),
+    }
+
+
 async def api_buy(request: web.Request):
     body = await read_json(request)
     plan_key = str(body.get("plan_key", ""))
+    idempotency_key = None
+    raw_idem = body.get("idempotency_key")
+    if isinstance(raw_idem, str) and raw_idem.strip():
+        idempotency_key = raw_idem.strip()[:128]
+    # درخواست تکراری/هم‌زمان با همان کلید: پیش از اعتبارسنجی دوباره کد تخفیف،
+    # سفارش قبلی را برگردان تا کد تخفیف/سفارش دوباره مصرف نشود.
+    if idempotency_key:
+        existing = await db.get_transaction_by_idempotency_key(
+            request["tg_id"], idempotency_key
+        )
+        if existing:
+            return web.json_response(_web_purchase_payload(existing, duplicate=True))
     discount = None
     raw_code = str(body.get("discount_code") or "").strip()
     if raw_code:
@@ -198,13 +225,20 @@ async def api_buy(request: web.Request):
             return service_error(services.ServiceError("پلن یافت نشد."))
         applied = await discounts.apply_discount(request["tg_id"], raw_code, plan)
         if not applied.get("ok"):
+            if idempotency_key:
+                existing = await db.get_transaction_by_idempotency_key(
+                    request["tg_id"], idempotency_key
+                )
+                if existing:
+                    return web.json_response(_web_purchase_payload(existing, duplicate=True))
             msg = await discounts.error_message(applied.get("error") or "not_found")
             return web.json_response({"error": msg, "code": applied.get("error")}, status=400)
         discount = applied["discount"]
     try:
-        tx_id = await services.buy_plan(
+        result = await services.buy_plan_detailed(
             request.app["bot"], request["tg_id"], plan_key,
             request["tg_user"].get("username"), discount=discount,
+            idempotency_key=idempotency_key,
         )
     except services.InsufficientBalance as e:
         if discount:
@@ -214,27 +248,40 @@ async def api_buy(request: web.Request):
         )
     except services.DiscountError as e:
         import discounts
+        if idempotency_key:
+            existing = await db.get_transaction_by_idempotency_key(
+                request["tg_id"], idempotency_key
+            )
+            if existing:
+                if discount:
+                    await db.release_discount_redemption(
+                        int(discount["redemption_id"]), request["tg_id"]
+                    )
+                return web.json_response(_web_purchase_payload(existing, duplicate=True))
         msg = await discounts.error_message(e.error_code)
         return web.json_response({"error": msg, "code": e.error_code}, status=400)
     except services.ServiceError as e:
         if discount:
             await db.release_discount_redemption(int(discount["redemption_id"]), request["tg_id"])
         return service_error(e)
-    tx = await db.get_transaction(tx_id)
-    return web.json_response({
-        "ok": True,
-        "tx_id": tx_id,
-        "amount": int(tx["amount"]) if tx else 0,
-        "amount_text": format_toman(int(tx["amount"])) if tx else "",
-    })
+    tx_id = int(result["tx_id"])
+    tx = await db.get_transaction(tx_id) or {}
+    if result.get("duplicate") and discount:
+        # رزرو اضافیِ همین درخواست تکراری آزاد می‌شود؛ رزرو سفارش اصلی status=used است.
+        await db.release_discount_redemption(int(discount["redemption_id"]), request["tg_id"])
+    return web.json_response(_web_purchase_payload(tx, duplicate=bool(result.get("duplicate"))))
 
 
 async def api_renew(request: web.Request):
     body = await read_json(request)
+    idempotency_key = None
+    raw_idem = body.get("idempotency_key")
+    if isinstance(raw_idem, str) and raw_idem.strip():
+        idempotency_key = raw_idem.strip()[:128]
     try:
-        tx_id = await services.renew_plan(
+        result = await services.renew_plan_detailed(
             request.app["bot"], request["tg_id"], int(body.get("tx_id", 0)),
-            request["tg_user"].get("username"),
+            request["tg_user"].get("username"), idempotency_key=idempotency_key,
         )
     except services.InsufficientBalance as e:
         return web.json_response(
@@ -242,7 +289,15 @@ async def api_renew(request: web.Request):
         )
     except services.ServiceError as e:
         return service_error(e)
-    return web.json_response({"ok": True, "tx_id": tx_id})
+    tx_id = int(result["tx_id"])
+    tx = await db.get_transaction(tx_id) or {}
+    return web.json_response({
+        "ok": True,
+        "tx_id": tx_id,
+        "status": tx.get("status"),
+        "instant": str(tx.get("approval_mode") or "") == "instant",
+        "duplicate": bool(result.get("duplicate")),
+    })
 
 
 async def api_payment_info(request: web.Request):

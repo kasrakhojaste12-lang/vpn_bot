@@ -285,6 +285,14 @@
     }));
   }
 
+  let buyIntent = null;
+  function newIdempotencyKey(prefix) {
+    const rand = (window.crypto && crypto.randomUUID)
+      ? crypto.randomUUID()
+      : (Date.now().toString(36) + "-" + Math.random().toString(36).slice(2));
+    return prefix + ":" + rand;
+  }
+
   async function buySelected() {
     if (!selectedPlan) return;
     const plan = plansCache.find(p => p.key === selectedPlan);
@@ -293,12 +301,24 @@
     const ok = await confirmDialog(`خرید ${plan.title} به مبلغ ${plan.price_text} از کیف پول؟` + (discountCode ? `\nکد تخفیف: ${discountCode}` : ""));
     if (!ok) return;
     const btn = document.getElementById("buy-btn");
+    if (btn.disabled) return;
     btn.disabled = true;
+    const intentSig = selectedPlan + "|" + discountCode;
+    if (!buyIntent || buyIntent.sig !== intentSig) {
+      buyIntent = { sig: intentSig, key: newIdempotencyKey("web-buy") };
+    }
     try {
-      const body = { plan_key: selectedPlan };
+      const body = { plan_key: selectedPlan, idempotency_key: buyIntent.key };
       if (discountCode) body.discount_code = discountCode;
       const r = await api("/api/buy", { body });
-      toast(`✅ سفارش ثبت شد (شماره ${r.tx_id})${r.amount_text ? " — مبلغ پرداختی: " + r.amount_text : ""}. پس از بررسی، کانفیگ در ربات ارسال می‌شود.`);
+      if (r.instant && (r.status === "provisioned" || r.status === "delivered")) {
+        toast(`✅ سفارش ثبت شد (شماره ${r.tx_id})${r.amount_text ? " — مبلغ پرداختی: " + r.amount_text : ""}. کانفیگ به‌صورت فوری در ربات ارسال شد.`);
+      } else if (r.instant) {
+        toast(`⏳ سفارش ثبت شد (شماره ${r.tx_id}). کانفیگ در حال آماده‌سازی است و در ربات ارسال می‌شود.`);
+      } else {
+        toast(`✅ سفارش ثبت شد (شماره ${r.tx_id})${r.amount_text ? " — مبلغ پرداختی: " + r.amount_text : ""}. پس از بررسی، کانفیگ در ربات ارسال می‌شود.`);
+      }
+      buyIntent = null;
       selectedPlan = null; if (codeInput) codeInput.value = "";
       renderPlans(); await refreshMe();
     } catch (e) {
@@ -322,14 +342,27 @@
     document.getElementById("renew-list").innerHTML = services.length
       ? services.map(s => `<button class="secondary" style="margin-bottom:8px" data-renew="${s.id}">♻️ تمدید ${esc(s.title)}</button>`).join("")
       : "";
+    const renewIntents = new Map();
     document.querySelectorAll("[data-renew]").forEach(b => b.addEventListener("click", async () => {
+      if (b.disabled) return;
       const ok = await confirmDialog("تمدید این سرویس از کیف پول انجام شود؟");
       if (!ok) return;
+      if (b.disabled) return;
+      b.disabled = true;
+      const txId = Number(b.dataset.renew);
+      if (!renewIntents.has(txId)) renewIntents.set(txId, newIdempotencyKey("web-renew"));
       try {
-        const r = await api("/api/renew", { body: { tx_id: Number(b.dataset.renew) } });
-        toast(`✅ تمدید ثبت شد (شماره ${r.tx_id}).`);
+        const r = await api("/api/renew", { body: { tx_id: txId, idempotency_key: renewIntents.get(txId) } });
+        renewIntents.delete(txId);
+        if (r.instant && (r.status === "provisioned" || r.status === "delivered")) {
+          toast(`✅ تمدید شد (شماره ${r.tx_id}) و کانفیگ به‌صورت فوری در ربات ارسال شد.`);
+        } else if (r.instant) {
+          toast(`⏳ تمدید ثبت شد (شماره ${r.tx_id}). کانفیگ در حال آماده‌سازی است.`);
+        } else {
+          toast(`✅ تمدید ثبت شد (شماره ${r.tx_id}).`);
+        }
         await refreshMe();
-      } catch (e) { alertMsg(errText(e)); }
+      } catch (e) { alertMsg(errText(e)); b.disabled = false; }
     }));
   }
 

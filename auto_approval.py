@@ -136,6 +136,10 @@ async def try_auto_approve(bot, tx_id: int) -> dict:
     tx = await db.get_transaction(int(tx_id))
     if not tx or tx["type"] != "purchase":
         return {"handled": False, "reason": "not_found"}
+    # سفارش‌های قبلاً پردازش‌شده (از جمله تحویل فوری/instant، auto یا manual) هرگز
+    # نباید دوباره توسط حالت تایید خودکار پردازش شوند.
+    if tx.get("approval_mode") or tx.get("status") != "awaiting_delivery":
+        return {"handled": False, "reason": "already_processed"}
     settings = await get_settings()
     now_ts = int(time.time())
     day_start = day_start_timestamp(now_ts)

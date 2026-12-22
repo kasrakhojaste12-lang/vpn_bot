@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import config
 import database as db
+import instant_delivery
 import menu_service
 import pasarguard
 import provisioning
@@ -83,6 +84,8 @@ def kb_buttons(reply_markup) -> list[tuple[str | None, str | None]]:
 class AutoRefundBase(FeatureBotTestBase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
+        # این تست‌ها مسیر قدیمی «حالت تایید خودکار» و بازگشت وجه را جدا از ارسال فوری بررسی می‌کنند
+        await instant_delivery.save_settings({"enabled": False})
         self.mock = MockPasarguardServer()
         await self.mock.start()
         self.state = self.mock.state

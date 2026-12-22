@@ -18,6 +18,7 @@ import menu_service
 import config
 from config import ADMIN_IDS, format_toman
 import auto_approval
+import instant_delivery
 
 logger = logging.getLogger(__name__)
 
@@ -50,15 +51,19 @@ class DiscountError(ServiceError):
 
 # ===================== خرید و تمدید =====================
 
-async def buy_plan(bot: Bot, telegram_id: int, plan_key: str, username: str | None = None,
-                   discount: dict | None = None) -> int:
-    """
-    خرید یک پلن از کیف پول. برمی‌گرداند شناسه تراکنش.
+async def buy_plan_detailed(bot: Bot, telegram_id: int, plan_key: str,
+                           username: str | None = None,
+                           discount: dict | None = None,
+                           idempotency_key: str | None = None) -> dict:
+    """خرید پلن از کیف پول و برگرداندن جزئیات کامل نتیجه.
 
     مبلغ در این مرحله از کیف پول کسر نمی‌شود؛ به‌صورت اتمیک «رزرو (هولد)» می‌شود
     تا موجودی قابل‌استفاده کاهش یافته و از خرج دوباره جلوگیری شود. کسر واقعی
     فقط پس از ساخت/تحویل موفق کانفیگ (finalize_order_payment) انجام می‌شود و در
     صورت خطا هولد آزاد می‌گردد.
+
+    اگر idempotency_key تکراری برای همین کاربر بیاید (double-tap/درخواست تکراری)،
+    همان سفارش قبلی برگردانده می‌شود و سفارش/سرویس دوم ساخته نمی‌شود.
     """
     plan = await db.get_plan(plan_key)
     if not plan:
@@ -77,6 +82,7 @@ async def buy_plan(bot: Bot, telegram_id: int, plan_key: str, username: str | No
         import time as _time
         result = await db.complete_discounted_purchase(
             telegram_id, plan_key, original_price, redemption_id, int(_time.time()),
+            idempotency_key=idempotency_key,
         )
         if not result.get("ok"):
             err = result.get("error") or "invalid_redemption"
@@ -92,6 +98,7 @@ async def buy_plan(bot: Bot, telegram_id: int, plan_key: str, username: str | No
     else:
         result = await db.create_purchase_order_with_hold(
             telegram_id, plan_key, original_price, original_amount=original_price,
+            idempotency_key=idempotency_key,
         )
         if not result.get("ok"):
             err = result.get("error")
@@ -102,8 +109,43 @@ async def buy_plan(bot: Bot, telegram_id: int, plan_key: str, username: str | No
             raise ServiceError("ثبت سفارش ناموفق بود.")
         tx_id = int(result["tx_id"])
 
-    await handle_new_purchase(bot, tx_id)
-    return tx_id
+    if result.get("duplicate"):
+        tx = await db.get_transaction(tx_id)
+        return {
+            "tx_id": tx_id,
+            "duplicate": True,
+            "instant": bool(tx and str(tx.get("approval_mode") or "") == instant_delivery.APPROVAL_MODE),
+            "status": tx.get("status") if tx else None,
+            "result": None,
+            "amount": int((tx or {}).get("amount") or result.get("amount") or 0),
+        }
+
+    outcome = await handle_new_purchase(bot, tx_id)
+    tx = await db.get_transaction(tx_id)
+    return {
+        "tx_id": tx_id,
+        "duplicate": False,
+        "instant": bool(tx and str(tx.get("approval_mode") or "") == instant_delivery.APPROVAL_MODE),
+        "status": tx.get("status") if tx else None,
+        "result": outcome.get("result") if isinstance(outcome, dict) else None,
+        "outcome": outcome,
+        "amount": int((tx or {}).get("amount") or result.get("amount") or final_price or 0),
+        "original_amount": original_price,
+        "discount_amount": discount_amount,
+        "discount_code": discount_code,
+        "discount_percent": discount_percent,
+    }
+
+
+async def buy_plan(bot: Bot, telegram_id: int, plan_key: str, username: str | None = None,
+                   discount: dict | None = None,
+                   idempotency_key: str | None = None) -> int:
+    """خرید پلن از کیف پول؛ شناسه تراکنش را برمی‌گرداند (wrapper buy_plan_detailed)."""
+    info = await buy_plan_detailed(
+        bot, telegram_id, plan_key, username,
+        discount=discount, idempotency_key=idempotency_key,
+    )
+    return int(info["tx_id"])
 
 
 def _price_line_for_transaction(tx: dict) -> str:
@@ -143,10 +185,30 @@ async def build_new_purchase_admin_text(tx: dict, plan: dict | None = None,
 
 
 async def handle_new_purchase(bot, tx_id: int) -> dict:
-    """پردازش سفارش خرید جدید: تایید خودکار (در صورت فعال بودن/واجد شرایط) یا اعلان ادمین با ۳ دکمه."""
+    """پردازش سفارش خرید جدید.
+
+    ترتیب:
+      1) ارسال فوری از کیف پول (در صورت روشن بودن و واجد شرایط بودن) — جدا از
+         حالت تایید خودکار و با نشانه instant/wallet.
+      2) حالت تایید خودکار (در صورت فعال بودن/واجد شرایط).
+      3) اعلان ادمین با ۳ دکمه (تایید/ارسال دستی/بازگشت وجه).
+    """
     tx = await db.get_transaction(int(tx_id))
     if not tx or tx["type"] != "purchase":
         return {"handled": False, "reason": "not_found"}
+    if tx.get("approval_mode") or tx.get("status") != "awaiting_delivery":
+        return {"handled": False, "reason": "already_processed"}
+
+    # ۱) مسیر ارسال فوری کانفیگ برای خرید از کیف پول
+    try:
+        instant_outcome = await instant_delivery.try_instant_delivery(bot, int(tx_id))
+    except Exception:
+        logger.exception("خطا در مسیر ارسال فوری سفارش #%s", tx_id)
+        instant_outcome = {"handled": False, "reason": "error"}
+    if instant_outcome.get("handled"):
+        return instant_outcome
+
+    # ۲) حالت تایید خودکار (رفتار قبلی؛ دست‌نخورده)
     try:
         outcome = await auto_approval.try_auto_approve(bot, int(tx_id))
     except Exception:
@@ -156,6 +218,8 @@ async def handle_new_purchase(bot, tx_id: int) -> dict:
         return outcome
     fresh = await db.get_transaction(int(tx_id))
     if not fresh or fresh["status"] not in ("awaiting_delivery", "pending"):
+        return outcome
+    if fresh.get("approval_mode"):
         return outcome
     text = await build_new_purchase_admin_text(fresh)
     from keyboards.admin_kb import get_send_config_kb
@@ -167,10 +231,10 @@ async def handle_new_purchase(bot, tx_id: int) -> dict:
     return outcome
 
 
-async def renew_plan(bot: Bot, telegram_id: int, old_tx_id: int, username: str | None = None) -> int:
-    """
-    تمدید یک سرویس تحویل‌شده. فقط صاحب همان سرویس می‌تواند تمدید کند.
-    """
+async def renew_plan_detailed(bot: Bot, telegram_id: int, old_tx_id: int,
+                              username: str | None = None,
+                              idempotency_key: str | None = None) -> dict:
+    """تمدید یک سرویس تحویل‌شده (جزئیات کامل). فقط صاحب همان سرویس مجاز است."""
     old_tx = await db.get_transaction(old_tx_id)
     if (
         not old_tx
@@ -180,7 +244,21 @@ async def renew_plan(bot: Bot, telegram_id: int, old_tx_id: int, username: str |
         or not old_tx.get("plan_key")
     ):
         raise ServiceError("سرویس یافت نشد.")
-    return await buy_plan(bot, telegram_id, old_tx["plan_key"], username)
+    return await buy_plan_detailed(
+        bot, telegram_id, old_tx["plan_key"], username,
+        idempotency_key=idempotency_key,
+    )
+
+
+async def renew_plan(bot: Bot, telegram_id: int, old_tx_id: int, username: str | None = None,
+                     idempotency_key: str | None = None) -> int:
+    """
+    تمدید یک سرویس تحویل‌شده. فقط صاحب همان سرویس می‌تواند تمدید کند.
+    """
+    info = await renew_plan_detailed(
+        bot, telegram_id, old_tx_id, username, idempotency_key=idempotency_key,
+    )
+    return int(info["tx_id"])
 
 
 async def deliver_config(bot: Bot, tx_id: int, config_text: str) -> None:

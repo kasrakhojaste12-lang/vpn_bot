@@ -218,6 +218,47 @@ to generate the QR code image sent to customers with their subscription link.
   `admin_order_approved_text`, `btn_admin_auto_approve_on`,
   `btn_admin_auto_approve_off` (all in the **متن‌ها** tab).
 
+### Instant wallet delivery («ارسال فوری کانفیگ برای خرید از کیف پول»)
+- **Default is ON.** Wallet-paid purchases (bot, Mini App and renewals/add-volume) are
+  provisioned immediately through the exact same pipeline as
+  **«⚡ تایید و ساخت کانفیگ (پنل)»** — PasarGuard user created/extended with the plan
+  volume/duration, subscription link + QR delivered to the customer — with no second admin
+  approval.
+- **Settings**: web panel **تنظیمات** → card «ارسال فوری کانفیگ برای خرید از کیف پول»
+  (`PUT /admin/api/settings` under `instant_delivery`):
+  - `enabled` (default `true`; turning it OFF returns every wallet purchase to the old
+    admin-approval flow),
+  - `max_amount` (تومان, empty/`0` = unlimited): orders above the cap use the old flow.
+  Separate from «حالت تایید خودکار سفارش‌ها»; they do not conflict (instant runs first for
+  wallet orders, auto-approve skips orders that already have an approval mode, and
+  receipt-paid orders never take the instant path).
+- **Money safety**: the wallet amount is held atomically at order creation and captured
+  only after successful delivery (`finalize_order_payment`); on panel failure the hold is
+  released, balance stays unchanged, the order becomes `failed`, the customer receives the
+  editable pending text, and admins get the failure notification with the retry button.
+  Retries/auto-retry charge exactly once.
+- **Race safety**: confirmation screens and renew buttons carry a per-screen idempotency
+  token (Mini App sends `idempotency_key` too); `transactions.idempotency_key` has a
+  partial unique index per user. Double taps / retries return the existing order instead of
+  creating a second service, and concurrent purchases can never overdraw the wallet.
+- **Notifications**: customer gets `purchase_instant_success_text` /
+  `purchase_instant_pending_text` (or `renew_instant_*`). Admins receive an informational
+  message with user, plan, amount, optional discount line, order id, remaining wallet
+  balance and result — **no action buttons** on success
+  (`admin_instant_delivery_success_text`); failure uses
+  `admin_instant_delivery_failed_text` with the usual retry (+ refund) buttons.
+- **Audit**: `approval_mode='instant'`, `approved_by='instant_wallet'`, order history
+  event `instant_approved` (`actor_type='system'`, `detail='instant_wallet'`). The web
+  orders table shows a `⚡ ارسال فوری (کیف پول)` badge; `/admin/api/transactions` and
+  `/admin/api/users/{id}` include `instant_delivery` + `history`.
+- **Receipt-based payments** (top-up receipts and legacy/direct receipt-paid purchase
+  orders) are unchanged: top-up approval keeps the existing admin receipt flow, and
+  receipt-paid purchase orders remain in the old approval path (manual admin approval or
+  auto-approve when its scope includes receipts).
+- Existing refund rules still apply: provisioned/delivered orders are refused; a failed
+  instant order can be cancelled from the web orders table without crediting extra money
+  (its hold was already released).
+
 ### «عدم ارسال و بازگشت وجه به کیف پول» (refund) button
 - Every new-purchase admin notification now has a third inline button
   **«↩️ عدم ارسال و بازگشت وجه به کیف پول»** (`RefundPurchaseCallback`, editable label
@@ -668,12 +709,12 @@ Tabs (Persian RTL UI):
 | **منو و دکمه‌ها** | Menu tree + editor + live Telegram preview |
 | **متن‌ها** | All static bot texts, grouped with key, description and used variables (incl. provisioning texts) |
 | **کاربران** | Search/paginate users, details, transactions, ban/unban |
-| **سفارش‌ها** | Transactions/orders with type & status filters; provisioning status, linked panel username, last error, attempts; order history/audit with `🤖 خودکار (auto)` badge; «⚡ تایید و ساخت کانفیگ», «🔁 تلاش مجدد» and «↩️ عدم ارسال و بازگشت وجه به کیف پول» (confirmation + optional reason modal) actions |
+| **سفارش‌ها** | Transactions/orders with type & status filters; provisioning status, linked panel username, last error, attempts; order history/audit with `🤖 خودکار (auto)` and `⚡ ارسال فوری از کیف پول` badges; «⚡ تایید و ساخت کانفیگ», «🔁 تلاش مجدد» and «↩️ عدم ارسال و بازگشت وجه به کیف پول» (confirmation + optional reason modal) actions |
 | **پلن‌ها** | Create/edit/delete plans, including duration in days (`duration_days`) used for panel expiry; 0/empty = no expiry |
 | **کدهای تخفیف** | Discount code CRUD (code/percent/total limit/per-user limit/expiry/plan restrictions/active), enable-disable toggle, per-code stats and users/usage modal |
 | **پیام همگانی** | Compose broadcast (HTML/MarkdownV2/plain, optional photo upload), audience selector, preview with recipient count, confirmation step, live progress, final report (sent/failed/blocked) and history |
 | **کیف پول و بازپرداخت** | Refund candidates (charged-but-undelivered orders) with confirmation + wallet ledger (`wallet_ledger`) filterable by user, with balance/held/available summary |
-| **تنظیمات** | New-user admin notification toggle + editable text; **حالت تایید خودکار سفارش‌ها** toggle, scope (`wallet`/`wallet_receipt`/`all` with warning), max amount, daily per-user limit; **عضویت اجباری در کانال** switch, channel list (ID/@username + join URL + optional label), allow-on-error fallback, test bot-in-channel status, verified-user count; service low-volume/near-expiry/ended notification toggles, thresholds and message key list; free-trial toggle, data amount, duration, connection/device limit, HWID note and trial-users list with dates |
+| **تنظیمات** | New-user admin notification toggle + editable text; **ارسال فوری کانفیگ برای خرید از کیف پول** toggle + optional max amount (blank = unlimited); **حالت تایید خودکار سفارش‌ها** toggle, scope (`wallet`/`wallet_receipt`/`all` with warning), max amount, daily per-user limit; **عضویت اجباری در کانال** switch, channel list (ID/@username + join URL + optional label), allow-on-error fallback, test bot-in-channel status, verified-user count; service low-volume/near-expiry/ended notification toggles, thresholds and message key list; free-trial toggle, data amount, duration, connection/device limit, HWID note and trial-users list with dates |
 | **پنل PasarGuard** | Panel URL/credentials/group settings, fetch groups from panel, «تست اتصال», reset overrides to `.env` |
 
 ### Full menu tree — how the bot builds sub-buttons
@@ -1149,7 +1190,16 @@ Covers:
   with buttons removed, customer refund message with buy-again button; bot admin toggle
   persistence 🟢/🔴 and non-admin rejection for toggle/approve/retry/refund callbacks;
   web settings validation/auth/CSRF and `/transactions` history + `/orders/{id}/refund`.
-- **Runtime test count: 148 tests (`python -m unittest discover -s tests -t .`), all passing.**
+- instant wallet delivery (`tests/test_instant_delivery.py`, 16 tests): default-on
+  immediate provisioning with one wallet charge and admin info without buttons; insufficient
+  balance old prompt/no order; PasarGuard outage releases hold, retry button, single charge
+  after successful retry; double-tap and concurrent purchases (one service, non-negative
+  balance); discount final price/usage count with idempotent retry; switch OFF / max amount
+  fallback to old flow; coexistence with auto-approve (no double processing) and receipt
+  orders kept on the old path; instant renewals/add-volume; Mini App buy/renew idempotency
+  (incl. discount retry); settings/texts API validation + CSRF/auth; order `instant_delivery`
+  marker/history and refund rules.
+- **Runtime test count: 164 tests (`python -m unittest discover -s tests -t .`), all passing.**
   The mandatory-membership tests cover default-off behavior, single-message combined
   `/start` welcome + join buttons (no main menu for non-members), blocking all
   commands/menu callbacks/purchases before verification, the not-joined/success/verified
@@ -1189,6 +1239,8 @@ vpn_bot/
 ├── menu_service.py             # dynamic keyboard/text rendering, colors, placeholders
 ├── services.py                 # shared business logic (bot + Mini App)
 ├── pasarguard.py               # PasarGuard API client (auth, retries, user CRUD, subs)
+├── auto_approval.py            # optional auto-approve mode settings + eligibility/try
+├── instant_delivery.py         # instant wallet delivery settings + eligibility/try
 ├── provisioning.py             # approve/retry/provision flow, QR delivery, auto-retry,
 │                               #      extension rule, «سرویس‌های من» live view
 ├── service_notifications.py    # periodic low-volume / near-expiry notification job
@@ -1224,6 +1276,7 @@ vpn_bot/
 │   ├── test_service_notifications.py
 │   ├── test_trial.py           # free-trial flow, atomic claim, settings/list API tests
 │   ├── test_membership.py      # membership gate bot/middleware/API/test-endpoint/migration tests
+│   ├── test_instant_delivery.py # instant wallet delivery flow, idempotency, failure/retry, settings/texts
 │   ├── mock_pasarguard.py      # local mock PasarGuard API server for tests
 │   └── browser_e2e.py          # optional headless-browser UI test
 ├── Dockerfile, docker-compose.yml

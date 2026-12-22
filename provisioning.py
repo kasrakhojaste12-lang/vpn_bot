@@ -42,6 +42,7 @@ from datetime import datetime
 
 import config
 import database as db
+import instant_delivery
 import menu_service
 from pasarguard import (
     PanelConfig,
@@ -510,6 +511,7 @@ async def deliver_service_message(bot, tx: dict, plan: dict, record: dict) -> No
 # ===================== تایید / تلاش مجدد =====================
 
 async def approve_purchase(bot, tx_id: int, *, auto: bool = False,
+                           instant: bool = False,
                            actor_username: str | None = None,
                            daily_limit: int = 0,
                            day_start_ts: int | None = None,
@@ -517,8 +519,10 @@ async def approve_purchase(bot, tx_id: int, *, auto: bool = False,
                            actor_id: int | None = None) -> dict:
     """تایید سفارش خرید و ساخت/تمدید خودکار کاربر در پنل PasarGuard.
 
-    با auto=True مسیر حالت تایید خودکار است؛ claim اتمیک وضعیت + سهمیه روزانه +
+    auto=True مسیر حالت تایید خودکار است؛ claim اتمیک وضعیت + سهمیه روزانه +
     ثبت رویداد auto در تاریخچه سفارش را انجام می‌دهد.
+    instant=True مسیر «ارسال فوری از کیف پول» است (جدا از auto؛ با نشانه
+    instant/wallet در تاریخچه ثبت می‌شود).
     """
     tx = await db.get_transaction(tx_id)
     if not tx or tx["type"] != "purchase":
@@ -541,7 +545,8 @@ async def approve_purchase(bot, tx_id: int, *, auto: bool = False,
         raise ProvisioningError("امکان رزرو مبلغ سفارش وجود ندارد.", code="hold_failed")
 
     claim = await db.claim_purchase_for_approval(
-        tx_id, auto=bool(auto), actor_username=actor_username,
+        tx_id, auto=bool(auto), instant=bool(instant),
+        actor_username=actor_username,
         actor_id=actor_id, daily_limit=daily_limit,
         day_start_ts=day_start_ts, now_ts=now_ts,
     )
@@ -635,6 +640,21 @@ def _retry_delay(attempts: int) -> int:
 
 
 # ===================== هسته ساخت/تمدید =====================
+
+def _discount_line_for_admin(tx: dict) -> str:
+    """خطوط تخفیف برای اعلان ادمین (در صورت وجود کد تخفیف)."""
+    code = str(tx.get("discount_code") or "").strip()
+    if not code:
+        return ""
+    amount = int(tx.get("amount") or 0)
+    original = int(tx.get("original_amount") or amount)
+    discount_amount = int(tx.get("discount_amount") or max(0, original - amount))
+    percent = int(round(discount_amount * 100 / original)) if original > 0 else 0
+    return (
+        f"🏷 کد تخفیف: {html.escape(code)} ({percent}٪)\n"
+        f"🎁 مبلغ تخفیف: {html.escape(config.format_toman(discount_amount))}\n"
+    )
+
 
 async def _provision_claimed(bot, tx: dict, plan: dict, record: dict) -> dict:
     """سفارش در وضعیت approved است؛ کاربر پنل را می‌سازد/تمدید می‌کند و پیام را می‌فرستد."""
@@ -826,7 +846,9 @@ async def _provision_claimed(bot, tx: dict, plan: dict, record: dict) -> dict:
         await db.reset_service_notifications(str(record.get("panel_username") or username))
     except Exception:
         logger.exception("ریست پرچم‌های اعلان سرویس %s ناموفق بود", record.get("panel_username") or username)
-    is_auto = str(tx.get("approval_mode") or "").lower() == "auto"
+    approval_mode = str(tx.get("approval_mode") or "").lower()
+    is_auto = approval_mode == "auto"
+    is_instant = approval_mode == instant_delivery.APPROVAL_MODE
     try:
         await db.add_order_history(
             tx_id, "provisioned", "system",
@@ -836,7 +858,24 @@ async def _provision_claimed(bot, tx: dict, plan: dict, record: dict) -> dict:
         logger.debug("ثبت تاریخچه provisioned سفارش #%s ناموفق بود", tx_id)
     user = await db.get_user(user_id) or {}
     tg_username = f"@{user.get('username')}" if user.get("username") else "ندارد"
-    if is_auto:
+    if is_instant:
+        balance_after = finalized.get("balance")
+        if balance_after is None:
+            balance_after = user.get("wallet_balance") or 0
+        instant_success_text = await menu_service.text(
+            "admin_instant_delivery_success_text",
+            tx_id=str(tx_id),
+            user_id=str(user_id),
+            username=html.escape(tg_username),
+            plan_title=html.escape(str(plan.get("title") or "")),
+            amount=html.escape(config.format_toman(int(tx.get("amount") or 0))),
+            discount_line=_discount_line_for_admin(tx),
+            wallet_balance=html.escape(config.format_toman(int(balance_after or 0))),
+            panel_username=html.escape(str(record.get("panel_username") or "")),
+        )
+        # اعلان اطلاعاتی بدون دکمه برای خرید فوری از کیف پول
+        await _notify_admins(bot, instant_success_text)
+    elif is_auto:
         auto_success_text = await menu_service.text(
             "admin_auto_approved_success_text",
             tx_id=str(tx_id),
@@ -898,8 +937,25 @@ async def _fail_provisioning(bot, tx: dict, plan: dict, error: str, *, panel_ok:
     except Exception:
         logger.debug("ثبت تاریخچه failed سفارش #%s ناموفق بود", tx_id)
     await _notify_customer_pending(bot, tx, await db.get_service_by_transaction(tx_id) or record)
-    is_auto = str(tx.get("approval_mode") or "").lower() == "auto"
-    if is_auto:
+    approval_mode = str(tx.get("approval_mode") or "").lower()
+    is_auto = approval_mode == "auto"
+    is_instant = approval_mode == instant_delivery.APPROVAL_MODE
+    if is_instant:
+        user = await db.get_user(int(tx["user_id"])) or {}
+        tg_username = f"@{user.get('username')}" if user.get("username") else "ندارد"
+        fail_text = await menu_service.text(
+            "admin_instant_delivery_failed_text",
+            tx_id=str(tx_id),
+            user_id=str(tx["user_id"]),
+            username=html.escape(tg_username),
+            plan_title=html.escape(str(plan.get("title") or "")),
+            amount=html.escape(config.format_toman(int(tx.get("amount") or 0))),
+            discount_line=_discount_line_for_admin(tx),
+            wallet_balance=html.escape(config.format_toman(int(user.get("wallet_balance") or 0))),
+            panel_username=html.escape(str(record.get("panel_username") or "")),
+            error=html.escape(error),
+        )
+    elif is_auto:
         user = await db.get_user(int(tx["user_id"])) or {}
         tg_username = f"@{user.get('username')}" if user.get("username") else "ندارد"
         fail_text = await menu_service.text(

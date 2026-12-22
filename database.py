@@ -46,6 +46,7 @@ async def init_db():
                 approved_by       TEXT,
                 refund_reason     TEXT,
                 refunded_by       TEXT,
+                idempotency_key   TEXT,
                 created_at        TEXT DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (user_id) REFERENCES users (telegram_id)
             )
@@ -378,6 +379,12 @@ async def init_db():
         await _ensure_column(db, "transactions", "approval_mode", "TEXT")
         await _ensure_column(db, "transactions", "auto_approved_at", "INTEGER DEFAULT 0")
         await _ensure_column(db, "transactions", "approved_by", "TEXT")
+        await _ensure_column(db, "transactions", "idempotency_key", "TEXT")
+        await db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_transactions_user_idempotency "
+            "ON transactions(user_id, idempotency_key) "
+            "WHERE idempotency_key IS NOT NULL AND TRIM(idempotency_key) != ''"
+        )
         await _ensure_column(db, "transactions", "refund_reason", "TEXT")
         await _ensure_column(db, "transactions", "refunded_by", "TEXT")
         # ارتقای جدول اعلان سرویس: پرچم اعلان «پایان سرویس» (paid + trial)
@@ -960,6 +967,21 @@ async def get_transaction(tx_id: int) -> dict | None:
     async with aiosqlite.connect(DB_NAME) as db:
         db.row_factory = aiosqlite.Row
         cursor = await db.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,))
+        row = await cursor.fetchone()
+        return dict(row) if row else None
+
+
+async def get_transaction_by_idempotency_key(user_id: int,
+                                             idempotency_key: str | None) -> dict | None:
+    key = str(idempotency_key or "").strip()[:128]
+    if not key:
+        return None
+    async with aiosqlite.connect(DB_NAME) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            "SELECT * FROM transactions WHERE user_id = ? AND idempotency_key = ?",
+            (int(user_id), key),
+        )
         row = await cursor.fetchone()
         return dict(row) if row else None
 
@@ -2251,19 +2273,43 @@ async def manual_adjust_wallet(user_id: int, delta: int,
 async def create_purchase_order_with_hold(user_id: int, plan_key: str, amount: int,
                                           original_amount: int | None = None,
                                           discount_code: str | None = None,
-                                          discount_amount: int = 0) -> dict:
+                                          discount_amount: int = 0,
+                                          idempotency_key: str | None = None) -> dict:
     """ثبت سفارش خرید + رزرو مبلغ (هولد) در یک تراکنش اتمیک.
 
     موجودی کیف پول در این مرحله کسر نمی‌شود؛ فقط «قابل‌استفاده» کاهش می‌یابد تا
     از خرج‌شدن دوباره جلوگیری شود. کسر واقعی هنگام تحویل موفق انجام می‌شود.
+    اگر idempotency_key تکراری برای همان کاربر ارسال شود، سفارش قبلی برگردانده
+    می‌شود (بدون ساخت سفارش/هولد جدید)؛ برای جلوگیری از double-tap.
     """
     amount = int(amount)
     if amount < 0:
         return {"ok": False, "error": "invalid_amount"}
+    idem_key = str(idempotency_key).strip()[:128] if idempotency_key else None
+    if idem_key == "":
+        idem_key = None
     async with aiosqlite.connect(DB_NAME, isolation_level=None) as db:
         db.row_factory = aiosqlite.Row
         await db.execute("BEGIN IMMEDIATE")
         try:
+            if idem_key:
+                cursor = await db.execute(
+                    "SELECT * FROM transactions WHERE user_id = ? AND idempotency_key = ?",
+                    (int(user_id), idem_key),
+                )
+                existing = await cursor.fetchone()
+                if existing:
+                    balance, held = await _wallet_balance_and_held(db, int(user_id))
+                    await db.rollback()
+                    return {
+                        "ok": True,
+                        "duplicate": True,
+                        "tx_id": int(existing["id"]),
+                        "amount": int(existing["amount"] or 0),
+                        "balance": int(balance or 0),
+                        "held": int(held or 0),
+                        "available": int(balance or 0) - int(held or 0),
+                    }
             balance, held = await _wallet_balance_and_held(db, int(user_id))
             if balance is None:
                 await db.rollback()
@@ -2278,11 +2324,12 @@ async def create_purchase_order_with_hold(user_id: int, plan_key: str, amount: i
             cursor = await db.execute(
                 """INSERT INTO transactions
                    (user_id, amount, type, status, plan_key, original_amount,
-                    discount_code, discount_amount, payment_state, payment_method)
-                   VALUES (?, ?, 'purchase', 'awaiting_delivery', ?, ?, ?, ?, 'held', 'wallet')""",
+                    discount_code, discount_amount, payment_state, payment_method,
+                    idempotency_key)
+                   VALUES (?, ?, 'purchase', 'awaiting_delivery', ?, ?, ?, ?, 'held', 'wallet', ?)""",
                 (int(user_id), amount, plan_key,
                  int(original_amount) if original_amount is not None else amount,
-                 discount_code, int(discount_amount or 0)),
+                 discount_code, int(discount_amount or 0), idem_key),
             )
             tx_id = cursor.lastrowid
             cursor = await db.execute(
@@ -2852,14 +2899,17 @@ async def count_auto_approved_for_user(user_id: int, since_ts: int) -> int:
 
 
 async def claim_purchase_for_approval(tx_id: int, *, auto: bool = False,
+                                      instant: bool = False,
                                       actor_username: str | None = None,
                                       actor_id: int | None = None,
                                       daily_limit: int = 0,
                                       day_start_ts: int | None = None,
                                       now_ts: int | None = None) -> dict:
-    """claim اتمیک سفارش awaiting_delivery → approved همراه با ثبت auto/manual و سهمیه روزانه.
+    """claim اتمیک سفارش awaiting_delivery → approved همراه با ثبت auto/instant/manual.
 
-    خروجی: {"ok": True, "approval_mode": "auto"|"manual"} یا {"ok": False, "error": ...}
+    instant=True مسیر «ارسال فوری از کیف پول» است (جدا از حالت تایید خودکار و بدون
+    سهمیه روزانه آن). خروجی: {"ok": True, "approval_mode": "auto"|"instant"|"manual"}
+    یا {"ok": False, "error": ...}
     """
     tx_id = int(tx_id)
     now_ts = int(now_ts if now_ts is not None else time.time())
@@ -2899,28 +2949,50 @@ async def claim_purchase_for_approval(tx_id: int, *, auto: bool = False,
                     await db.rollback()
                     return {"ok": False, "error": "daily_limit", "count": count,
                             "daily_limit": int(daily_limit)}
-            approval_mode = "auto" if auto else "manual"
-            approved_by = "auto" if auto else (actor_username or None)
+            if instant:
+                approval_mode = "instant"
+                approved_by = "instant_wallet"
+                auto_approved_at = 0
+                event = "instant_approved"
+                actor_type = "system"
+                history_actor_id = None
+                history_actor_username = "instant_wallet"
+                detail = "instant_wallet"
+            elif auto:
+                approval_mode = "auto"
+                approved_by = "auto"
+                auto_approved_at = now_ts
+                event = "auto_approved"
+                actor_type = "auto"
+                history_actor_id = None
+                history_actor_username = "auto"
+                detail = "auto"
+            else:
+                approval_mode = "manual"
+                approved_by = actor_username or None
+                auto_approved_at = 0
+                event = "manual_approved"
+                actor_type = "admin"
+                history_actor_id = actor_id
+                history_actor_username = actor_username
+                detail = actor_username or "manual"
             cursor = await db.execute(
                 """UPDATE transactions
                    SET status = 'approved', approval_mode = ?, approved_by = ?,
                        auto_approved_at = ?
                    WHERE id = ? AND type = 'purchase' AND status = 'awaiting_delivery'
                      AND COALESCE(refunded_at, '') = ''""",
-                (approval_mode, approved_by, now_ts if auto else 0, tx_id),
+                (approval_mode, approved_by, auto_approved_at, tx_id),
             )
             if cursor.rowcount != 1:
                 await db.rollback()
                 return {"ok": False, "error": "in_progress"}
-            event = "auto_approved" if auto else "manual_approved"
-            actor_type = "auto" if auto else "admin"
-            detail = "auto" if auto else (actor_username or "manual")
             await db.execute(
                 """INSERT INTO order_history
                    (transaction_id, event, actor_type, actor_id, actor_username, detail)
                    VALUES (?, ?, ?, ?, ?, ?)""",
-                (tx_id, event, actor_type, (None if auto else actor_id),
-                 ("auto" if auto else actor_username), detail),
+                (tx_id, event, actor_type, history_actor_id,
+                 history_actor_username, detail),
             )
             await db.commit()
             return {"ok": True, "approval_mode": approval_mode}
@@ -3365,18 +3437,49 @@ async def release_discount_redemption(redemption_id: int,
 async def complete_discounted_purchase(user_id: int, plan_key: str,
                                        plan_price: int, redemption_id: int,
                                        now_ts: int,
-                                       reservation_ttl_seconds: int = 1800) -> dict:
+                                       reservation_ttl_seconds: int = 1800,
+                                       idempotency_key: str | None = None) -> dict:
     """ثبت اتمیک سفارش خرید با کد تخفیف + رزرو مبلغ (هولد).
 
     بررسی اعتبار رزرو/کد، بررسی موجودی قابل‌استفاده (با احتساب هولدهای فعال)،
     ثبت تراکنش با مبلغ نهایی، هولد مبلغ و تبدیل رزرو کد تخفیف به «استفاده‌شده»
     همه در یک تراکنش BEGIN IMMEDIATE انجام می‌شوند. موجودی کیف پول اینجا کسر
     نمی‌شود؛ کسر واقعی هنگام تحویل موفق انجام می‌شود.
+    idempotency_key تکراری برای همان کاربر → همان سفارش قبلی بدون مصرف دوباره کد.
     """
+    idem_key = str(idempotency_key).strip()[:128] if idempotency_key else None
+    if idem_key == "":
+        idem_key = None
     async with aiosqlite.connect(DB_NAME, isolation_level=None) as db:
         db.row_factory = aiosqlite.Row
         await db.execute("BEGIN IMMEDIATE")
         try:
+            if idem_key:
+                cursor = await db.execute(
+                    "SELECT * FROM transactions WHERE user_id = ? AND idempotency_key = ?",
+                    (int(user_id), idem_key),
+                )
+                existing = await cursor.fetchone()
+                if existing:
+                    balance, held = await _wallet_balance_and_held(db, int(user_id))
+                    await db.rollback()
+                    original = int(existing["original_amount"] or existing["amount"] or 0)
+                    amount = int(existing["amount"] or 0)
+                    discount_amount = int(existing["discount_amount"] or 0)
+                    percent = int(round(discount_amount * 100 / original)) if original > 0 else 0
+                    return {
+                        "ok": True,
+                        "duplicate": True,
+                        "tx_id": int(existing["id"]),
+                        "amount": amount,
+                        "original_amount": original,
+                        "discount_amount": discount_amount,
+                        "discount_code": existing["discount_code"],
+                        "discount_percent": percent,
+                        "balance": int(balance or 0),
+                        "held": int(held or 0),
+                        "available": int(balance or 0) - int(held or 0),
+                    }
             cursor = await db.execute(
                 "SELECT * FROM discount_redemptions WHERE id = ? AND user_id = ?",
                 (redemption_id, user_id),
@@ -3456,10 +3559,11 @@ async def complete_discounted_purchase(user_id: int, plan_key: str,
             cursor = await db.execute(
                 """INSERT INTO transactions
                    (user_id, amount, type, status, plan_key,
-                    original_amount, discount_code, discount_amount, payment_state, payment_method)
-                   VALUES (?, ?, 'purchase', 'awaiting_delivery', ?, ?, ?, ?, 'held', 'wallet')""",
+                    original_amount, discount_code, discount_amount, payment_state, payment_method,
+                    idempotency_key)
+                   VALUES (?, ?, 'purchase', 'awaiting_delivery', ?, ?, ?, ?, 'held', 'wallet', ?)""",
                 (user_id, final_amount, plan_key, original, code["code"],
-                 discount_amount),
+                 discount_amount, idem_key),
             )
             tx_id = cursor.lastrowid
             cursor = await db.execute(

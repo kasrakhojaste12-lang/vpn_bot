@@ -30,6 +30,7 @@ import config
 import database as db
 import discounts
 import filters
+import instant_delivery
 import menu_service
 import pasarguard
 import provisioning
@@ -163,6 +164,11 @@ class FeatureBotTestBase(BasePanelTest):
 # ============================================================================
 
 class DiscountBotTests(FeatureBotTestBase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        # این تست‌ها مسیر قدیمی تایید دستی/بررسی را تست می‌کنند
+        await instant_delivery.save_settings({"enabled": False})
+
     async def _apply_code(self, uid: int, code: str, plan_key: str = "vol_30",
                           press_button: bool = True) -> list[str]:
         await self.feed_callback(f"plan:{plan_key}", uid)
@@ -768,6 +774,7 @@ class BroadcastBotAndPanelTests(FeatureBotTestBase):
 class PlanExpiryFlowTests(FeatureBotTestBase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
+        await instant_delivery.save_settings({"enabled": False})
         self.mock = MockPasarguardServer()
         await self.mock.start()
         self.state = self.mock.state

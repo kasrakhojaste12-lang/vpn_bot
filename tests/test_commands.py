@@ -19,6 +19,7 @@ from aiogram.types import CallbackQuery, Chat, Message, MessageEntity, Update, U
 
 import config
 import database as db
+import instant_delivery
 import menu_service
 from callback_data import ConfirmPurchaseCallback
 from handlers import common_handlers
@@ -35,6 +36,7 @@ CALLBACK_QUERY_ID = 123456  # = bot.id در توکن تست
 class CommandHandlerTests(BasePanelTest):
     async def asyncSetUp(self):
         await super().asyncSetUp()
+        await instant_delivery.save_settings({"enabled": False})
         self.session = CaptureSession()
         self.tg_bot = Bot(
             token="123456:TEST_TOKEN_FOR_UNIT_TESTS",
