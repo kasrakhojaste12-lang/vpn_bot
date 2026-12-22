@@ -33,6 +33,11 @@ except ImportError:  # اجرای مستقیم
 
 
 # متن‌های دقیق پیش‌فرض خواسته‌شده
+DEFAULT_WELCOME_JOIN = (
+    "👋 سلام {name} عزیز، به ربات V2rayGo خوش اومدی!\n\n"
+    "📢 برای استفاده از امکانات ربات، لطفاً ابتدا در کانال اصلی ما عضو شوید.\n\n"
+    "بعد از عضویت، به ربات برگردید و روی دکمه «✅ عضو شدم» بزنید."
+)
 DEFAULT_JOIN_NOTICE = (
     "📢 برای استفاده از امکانات ربات، لطفاً ابتدا در کانال اصلی ما عضو شوید.\n\n"
     "بعد از عضویت، به ربات برگردید و روی دکمه «✅ عضو شدم» بزنید."
@@ -183,11 +188,13 @@ class MembershipBotTests(MembershipBotTestBase):
         mark = self.mark()
         await self.feed_message("/start", uid, first_name="Ali")
         sends = self.sends_to(mark, uid)
-        self.assertEqual(len(sends), 2, sends)
-        self.assertIn("خوش آمدید", sends[0]["text"])
-        self.assertEqual(sends[1]["text"], DEFAULT_JOIN_NOTICE)
+        # کاربر غیرعضو فقط یک پیام ترکیبی (خوش‌آمد کوتاه + درخواست عضویت) می‌گیرد؛
+        # هیچ پیام منوی اصلی/تاریخ/کانال/پشتیبانی جداگانه‌ای ارسال نمی‌شود.
+        self.assertEqual(len(sends), 1, sends)
+        self.assertEqual(sends[0]["text"], DEFAULT_WELCOME_JOIN.format(name="Ali"))
+        self.assertNotIn("خوش آمدید", sends[0]["text"])
 
-        rows = self.kb_rows_payload(sends[1])
+        rows = self.kb_rows_payload(sends[0])
         self.assertEqual(len(rows), 2)
         join_btn = rows[0][0]
         self.assertEqual(join_btn["text"], DEFAULT_BTN_JOIN)
@@ -195,6 +202,11 @@ class MembershipBotTests(MembershipBotTestBase):
         check_btn = rows[1][0]
         self.assertEqual(check_btn["text"], DEFAULT_BTN_CHECK)
         self.assertEqual(check_btn["callback_data"], "membership_check")
+        # فقط دکمه‌های عضویت؛ هیچ دکمه/کال‌بک منوی اصلی وجود ندارد
+        self.assertEqual(
+            [b.get("callback_data") for b in self.kb_flat_payload(sends[0])],
+            [None, "membership_check"],
+        )
         self.assertEqual(self.session.status_calls, [("@test_channel", uid)])
         user = await db.get_user(uid)
         self.assertEqual(int(user["membership_verified"]), 0)
@@ -270,6 +282,14 @@ class MembershipBotTests(MembershipBotTestBase):
         self.assertEqual(int((await db.get_user(uid))["membership_verified"]), 1)
         self.assertEqual(await db.get_membership_verified_count(), 1)
 
+        # /start بعدی کاربر تأییدشده مستقیماً منوی اصلی عادی را می‌فرستد (بدون پیام عضویت)
+        mark = self.mark()
+        await self.feed_message("/start", uid, first_name="Ali")
+        sends = self.sends_to(mark, uid)
+        self.assertEqual(len(sends), 1)
+        self.assertIn("خوش آمدید", sends[0]["text"])
+        self.assertTrue(self.kb_flat_payload(sends[0]))
+
         # اکنون امکانات بدون پیام اضافه کار می‌کنند و از کش استفاده می‌شود
         calls_after_verify = len(self.session.status_calls)
         mark = self.mark()
@@ -313,9 +333,9 @@ class MembershipBotTests(MembershipBotTestBase):
         mark = self.mark()
         await self.feed_message("/start", uid, first_name="Sara")
         sends = self.sends_to(mark, uid)
-        self.assertEqual(len(sends), 2)
-        self.assertEqual(sends[1]["text"], DEFAULT_JOIN_NOTICE)
-        rows = self.kb_rows_payload(sends[1])
+        self.assertEqual(len(sends), 1, sends)
+        self.assertEqual(sends[0]["text"], DEFAULT_WELCOME_JOIN.format(name="Sara"))
+        rows = self.kb_rows_payload(sends[0])
         self.assertEqual(len(rows), 3)
         self.assertEqual(rows[0][0]["text"], "کانال اصلی")
         self.assertEqual(rows[0][0]["url"], "https://t.me/chan_a")
@@ -400,6 +420,24 @@ class MembershipBotTests(MembershipBotTestBase):
         self.assertEqual(len(self.session.status_calls), calls + 3)
         self.assertEqual(int((await db.get_user(uid))["membership_verified"]), 0)
 
+        # منوی قدیمی که هنوز باز است: کلیک روی دکمه منو پس از ترک کانال → مسدود و
+        # ویرایش همان پیام به درخواست عضویت با دکمه‌ها (بدون اجرای قابلیت/باز کردن منو)
+        mark = self.mark()
+        await self.feed_callback("menu_wallet", uid, first_name="Reza")
+        answers = self.callback_answers_since(mark)
+        self.assertEqual(len(answers), 1)
+        self.assertEqual(answers[0]["text"], DEFAULT_BLOCKED)
+        self.assertTrue(answers[0].get("show_alert"))
+        edits = self.method_payload_since(mark, "EditMessageText")
+        self.assertEqual(len(edits), 1)
+        self.assertEqual(edits[0]["text"], DEFAULT_JOIN_NOTICE)
+        self.assertEqual(
+            [b.get("callback_data") for b in self.kb_flat_payload(edits[0])],
+            [None, "membership_check"],
+        )
+        # از کش not_member استفاده شد؛ درخواست اضافه‌ای به API تلگرام نرفت
+        self.assertEqual(len(self.session.status_calls), calls + 3)
+
     async def test_error_fallback_allow_notifies_admins_once_and_can_block(self):
         uid = 5404
         await self.enable_gate(allow_on_error=True)
@@ -457,8 +495,8 @@ class MembershipBotTests(MembershipBotTestBase):
         mark = self.mark()
         await self.feed_message("/start", uid3, first_name="Omid")
         sends = self.sends_to(mark, uid3)
-        self.assertEqual(len(sends), 2)
-        self.assertEqual(sends[1]["text"], DEFAULT_JOIN_NOTICE)
+        self.assertEqual(len(sends), 1, sends)
+        self.assertEqual(sends[0]["text"], DEFAULT_WELCOME_JOIN.format(name="Omid"))
         self.assertEqual(self.session.status_calls[-1], ("@test_channel", uid3))
 
         # پس از پایان cooldown، اعلان ادمین دوباره ارسال می‌شود
@@ -488,8 +526,8 @@ class MembershipBotTests(MembershipBotTestBase):
         mark = self.mark()
         await self.feed_message("/start", uid, first_name="Sina")
         sends = self.sends_to(mark, uid)
-        self.assertEqual(len(sends), 2)
-        self.assertEqual(sends[1]["text"], DEFAULT_JOIN_NOTICE)
+        self.assertEqual(len(sends), 1, sends)
+        self.assertEqual(sends[0]["text"], DEFAULT_WELCOME_JOIN.format(name="Sina"))
         self.assertEqual(int((await db.get_user(uid))["membership_verified"]), 0)
         alerts = [
             p for p in self.sends_to(mark, ADMIN_ID)
@@ -565,19 +603,91 @@ class MembershipBotTests(MembershipBotTestBase):
         self.assertEqual(txs[0]["plan_key"], "vol_30")
         self.assertEqual(len(self.session.status_calls), calls)  # از کش، بدون API اضافه
 
-    async def test_admin_texts_edits_apply_to_join_prompt(self):
+    async def test_admin_texts_edits_apply_to_combined_start_and_join_prompt(self):
         uid = 5608
         await self.enable_gate()
+        await db.set_text("membership_welcome_join_text", "WELCOME {name}\nJOIN {first_name}", "x")
         await db.set_text("membership_join_notice_text", "JOIN NOW {first_name}", "x")
         await db.set_text("membership_btn_join", "GO CHANNEL", "x")
         await db.set_text("membership_btn_check", "I JOINED", "x")
+
         mark = self.mark()
         await self.feed_message("/start", uid, first_name="Ali")
         sends = self.sends_to(mark, uid)
-        self.assertEqual(sends[1]["text"], "JOIN NOW Ali")
-        buttons = self.kb_flat_payload(sends[1])
+        self.assertEqual(len(sends), 1, sends)
+        self.assertEqual(sends[0]["text"], "WELCOME Ali\nJOIN Ali")
+        buttons = self.kb_flat_payload(sends[0])
         self.assertEqual(buttons[0]["text"], "GO CHANNEL")
         self.assertEqual(buttons[1]["text"], "I JOINED")
+
+        # متن درخواست عضویت جداگانه هنوز برای تلاش‌های مسدودشده (دستورها/کال‌بک‌ها) استفاده می‌شود
+        mark = self.mark()
+        await self.feed_message("/wallet", uid, first_name="Ali")
+        blocked_sends = self.sends_to(mark, uid)
+        self.assertEqual(len(blocked_sends), 2, blocked_sends)
+        self.assertEqual(blocked_sends[1]["text"], "JOIN NOW Ali")
+
+    async def test_referral_and_admin_notify_once_through_join_flow(self):
+        uid = 5610
+        inviter_id = 5611
+        await db.register_new_user(inviter_id, "inviter", "Inviter")
+        await self.enable_gate()
+        # اعلان کاربر جدید در تست‌های پایه خاموش است؛ اینجا روشنش می‌کنیم
+        await db.set_setting(NEW_USER_NOTIFY_SETTING_KEY, "1")
+        self.session.member_statuses[("@test_channel", uid)] = "left"
+
+        mark = self.mark()
+        await self.feed_message(f"/start ref_{inviter_id}", uid, first_name="Ali", username="ali_ref")
+        sends = self.sends_to(mark, uid)
+        self.assertEqual(len(sends), 1, sends)
+        self.assertEqual(sends[0]["text"], DEFAULT_WELCOME_JOIN.format(name="Ali"))
+        self.assertNotIn("خوش آمدید", sends[0]["text"])
+        # پارامتر دعوت در همان اولین /start ذخیره و اعمال شده است
+        user = await db.get_user(uid)
+        self.assertEqual(int(user["referred_by"]), inviter_id)
+        self.assertEqual(int((await db.get_user(inviter_id))["invite_count"]), 1)
+        # اعلان کاربر جدید فقط یک بار و همان زمان اولین /start (قبل از عضویت) به ادمین می‌رسد
+        admin_sends = [
+            p for p in self.sends_to(mark, ADMIN_ID)
+            if "کاربر جدید" in p.get("text", "") or "تعداد کل کاربران" in p.get("text", "")
+        ]
+        self.assertEqual(len(admin_sends), 1, self.sends_to(mark, ADMIN_ID))
+        self.assertIn(str(uid), admin_sends[0]["text"])
+
+        # هنوز عضو نیست → هشدار، بدون منو، بدون از دست رفتن دعوت یا اعلان تکراری
+        mark = self.mark()
+        await self.feed_callback("membership_check", uid, first_name="Ali")
+        self.assertEqual(self.callback_answers_since(mark)[0]["text"], DEFAULT_NOT_JOINED)
+        self.assertEqual(self.sends_to(mark, uid), [])
+        self.assertEqual(int((await db.get_user(uid))["referred_by"]), inviter_id)
+        self.assertEqual(int((await db.get_user(inviter_id))["invite_count"]), 1)
+        self.assertEqual(self.sends_to(mark, ADMIN_ID), [])
+
+        # عضویت + دکمه «عضو شدم» → پیام موفقیت و سپس منوی اصلی کامل
+        self.session.member_statuses[("@test_channel", uid)] = "member"
+        mark = self.mark()
+        await self.feed_callback("membership_check", uid, first_name="Ali")
+        edits = self.method_payload_since(mark, "EditMessageText")
+        self.assertEqual(len(edits), 1)
+        self.assertEqual(edits[0]["text"], DEFAULT_SUCCESS)
+        sends = self.sends_to(mark, uid)
+        self.assertEqual(len(sends), 1, sends)
+        self.assertIn("خوش آمدید", sends[0]["text"])
+        self.assertTrue(self.kb_flat_payload(sends[0]))
+        self.assertEqual(int((await db.get_user(uid))["referred_by"]), inviter_id)
+        self.assertEqual(int((await db.get_user(inviter_id))["invite_count"]), 1)
+        self.assertEqual(self.sends_to(mark, ADMIN_ID), [])
+
+        # /start دوم: منوی عادی مستقیم، بدون پیام عضویت، بدون اعلان/شمارش دوباره
+        mark = self.mark()
+        await self.feed_message(f"/start ref_{inviter_id}", uid, first_name="Ali", username="ali_ref")
+        sends = self.sends_to(mark, uid)
+        self.assertEqual(len(sends), 1, sends)
+        self.assertIn("خوش آمدید", sends[0]["text"])
+        self.assertNotIn("عضو شوید", sends[0]["text"])
+        self.assertEqual(int((await db.get_user(uid))["referred_by"]), inviter_id)
+        self.assertEqual(int((await db.get_user(inviter_id))["invite_count"]), 1)
+        self.assertEqual(self.sends_to(mark, ADMIN_ID), [])
 
 
 # ============================================================================
@@ -601,6 +711,7 @@ class MembershipAdminApiTests(BasePanelTest):
 
     async def test_default_texts_settings_payload_and_auth_csrf(self):
         # متن‌های پیش‌فرض دقیقاً مطابق خواسته
+        self.assertEqual(await db.get_text("membership_welcome_join_text"), DEFAULT_WELCOME_JOIN)
         self.assertEqual(await db.get_text("membership_join_notice_text"), DEFAULT_JOIN_NOTICE)
         self.assertEqual(await db.get_text("membership_btn_join"), DEFAULT_BTN_JOIN)
         self.assertEqual(await db.get_text("membership_btn_check"), DEFAULT_BTN_CHECK)
@@ -618,7 +729,8 @@ class MembershipAdminApiTests(BasePanelTest):
         self.assertEqual(ms["channels"], [])
         self.assertEqual(ms["verified_count"], 0)
         for key in (
-            "membership_join_notice_text", "membership_btn_join", "membership_btn_check",
+            "membership_welcome_join_text", "membership_join_notice_text",
+            "membership_btn_join", "membership_btn_check",
             "membership_not_joined_text", "membership_success_text", "membership_blocked_text",
         ):
             self.assertIn(key, ms["text_keys"])
@@ -626,6 +738,7 @@ class MembershipAdminApiTests(BasePanelTest):
         # کلیدهای جدید در لیست متن‌ها هستند
         res = await self.req("GET", "/texts")
         texts = {t["key"]: t["value"] for t in (await res.json())["texts"]}
+        self.assertEqual(texts["membership_welcome_join_text"], DEFAULT_WELCOME_JOIN)
         self.assertEqual(texts["membership_join_notice_text"], DEFAULT_JOIN_NOTICE)
         self.assertEqual(texts["membership_btn_check"], DEFAULT_BTN_CHECK)
 
@@ -633,6 +746,10 @@ class MembershipAdminApiTests(BasePanelTest):
         res = await self.req("PUT", "/texts/membership_btn_check", {"value": "عضو شدم ✅"})
         self.assertEqual(res.status, 200, await res.text())
         self.assertEqual(await db.get_text("membership_btn_check"), "عضو شدم ✅")
+        # متن ترکیبی خوش‌آمد + عضویت هم از تب متن‌ها قابل ویرایش است
+        res = await self.req("PUT", "/texts/membership_welcome_join_text", {"value": "سلام {name} 👋"})
+        self.assertEqual(res.status, 200, await res.text())
+        self.assertEqual(await db.get_text("membership_welcome_join_text"), "سلام {name} 👋")
 
         # CSRF و احراز هویت
         res = await self.req("PUT", "/settings", {"membership": {"enabled": False}}, csrf=None)
@@ -914,5 +1031,7 @@ class MembershipMigrationTests(BasePanelTest):
             self.assertEqual(await db.get_membership_verified_count(), 1)
             await db.set_user_membership_verified(4444, False)
             self.assertEqual(await db.get_membership_verified_count(), 0)
+            # متن ترکیبی جدید /start هم به‌صورت idempotent روی دیتابیس قدیمی seed می‌شود
+            self.assertEqual(await db.get_text("membership_welcome_join_text"), DEFAULT_WELCOME_JOIN)
         finally:
             db.DB_NAME = old_db

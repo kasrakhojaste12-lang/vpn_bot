@@ -2276,7 +2276,7 @@
     });
 
     const textKeys = (ms.text_keys || [
-      'membership_join_notice_text', 'membership_btn_join', 'membership_btn_check',
+      'membership_welcome_join_text', 'membership_join_notice_text', 'membership_btn_join', 'membership_btn_check',
       'membership_not_joined_text', 'membership_success_text', 'membership_blocked_text',
     ]);
     return h('section', { class: 'card', id: 'membership-settings-card', style: { marginTop: '16px' } },

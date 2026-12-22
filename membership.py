@@ -58,6 +58,7 @@ LABEL_MAX_LEN = 64
 
 # کلیدهای متنی قابل ویرایش این قابلیت (در تب «متن‌ها»)
 TEXT_KEYS = (
+    "membership_welcome_join_text",
     "membership_join_notice_text",
     "membership_btn_join",
     "membership_btn_check",
@@ -450,32 +451,30 @@ async def is_allowed(bot, user_id: int, force: bool = False) -> MembershipResult
 
 # ===================== نما و کیبورد درخواست عضویت =====================
 
+def _name_vars(first_name: str = "") -> dict:
+    safe_name = menu_service.safe_first_name(first_name)
+    return {"first_name": safe_name, "name": safe_name}
+
+
+async def welcome_join_text(first_name: str = "") -> str:
+    """متن ترکیبی خوش‌آمدگویی کوتاه + درخواست عضویت برای /start کاربران غیرعضو."""
+    return await menu_service.text("membership_welcome_join_text", **_name_vars(first_name))
+
+
 async def join_notice_text(first_name: str = "") -> str:
-    return await menu_service.text(
-        "membership_join_notice_text",
-        first_name=menu_service.safe_first_name(first_name),
-    )
+    return await menu_service.text("membership_join_notice_text", **_name_vars(first_name))
 
 
 async def blocked_text(first_name: str = "") -> str:
-    return await menu_service.text(
-        "membership_blocked_text",
-        first_name=menu_service.safe_first_name(first_name),
-    )
+    return await menu_service.text("membership_blocked_text", **_name_vars(first_name))
 
 
 async def not_joined_text(first_name: str = "") -> str:
-    return await menu_service.text(
-        "membership_not_joined_text",
-        first_name=menu_service.safe_first_name(first_name),
-    )
+    return await menu_service.text("membership_not_joined_text", **_name_vars(first_name))
 
 
 async def success_text(first_name: str = "") -> str:
-    return await menu_service.text(
-        "membership_success_text",
-        first_name=menu_service.safe_first_name(first_name),
-    )
+    return await menu_service.text("membership_success_text", **_name_vars(first_name))
 
 
 async def build_join_keyboard(channels: list[dict] | None = None) -> InlineKeyboardMarkup:
@@ -495,6 +494,13 @@ async def build_join_keyboard(channels: list[dict] | None = None) -> InlineKeybo
 
 async def join_prompt_view(first_name: str = "", channels: list[dict] | None = None):
     text = await join_notice_text(first_name)
+    markup = await build_join_keyboard(channels)
+    return text, markup
+
+
+async def welcome_join_prompt_view(first_name: str = "", channels: list[dict] | None = None):
+    """پیام واحد /start برای کاربر غیرعضو: متن ترکیبی + دکمه‌های عضویت."""
+    text = await welcome_join_text(first_name)
     markup = await build_join_keyboard(channels)
     return text, markup
 

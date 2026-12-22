@@ -134,10 +134,9 @@ async def cmd_start(message: Message, bot: Bot):
                 )
                 await db.reset_invite_count(referred_by)
 
-    menu_text, menu_kb = await menu_service.main_menu_view(first_name)
-
     # عضویت اجباری کانال: ادمین‌ها همیشه مجاز هستند و در صورت خاموش بودن قابلیت
-    # هیچ بررسی/درخواست اضافه‌ای ارسال نمی‌شود.
+    # هیچ بررسی/درخواست اضافه‌ای ارسال نمی‌شود. ثبت کاربر، کد دعوت و اعلان کاربر
+    # جدید بالاتر از این بررسی انجام شده تا با رفتن کاربر به مرحله عضویت از دست نروند.
     if not membership.is_admin(telegram_id):
         try:
             result = await membership.check_membership(bot, telegram_id, force=True)
@@ -145,12 +144,13 @@ async def cmd_start(message: Message, bot: Bot):
             logger.exception("بررسی عضویت اجباری در /start ناموفق بود (کاربر %s)", telegram_id)
             result = None
         if result is not None and not result.allowed:
-            # ابتدا پیام خوش‌آمدگویی عادی، سپس درخواست عضویت با دکمه‌ها
-            await message.answer(menu_text, reply_markup=menu_kb)
-            join_text, join_kb = await membership.join_prompt_view(first_name)
+            # کاربر غیرعضو: فقط یک پیام کوتاه (خوش‌آمد + دعوت به عضویت) با دکمه‌های عضویت؛
+            # منوی اصلی بعد از تأیید عضویت با دکمه «✅ عضو شدم» ارسال می‌شود.
+            join_text, join_kb = await membership.welcome_join_prompt_view(first_name)
             await message.answer(join_text, reply_markup=join_kb)
             return
 
+    menu_text, menu_kb = await menu_service.main_menu_view(first_name)
     await message.answer(menu_text, reply_markup=menu_kb)
 
 

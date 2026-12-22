@@ -108,13 +108,20 @@ to generate the QR code image sent to customers with their subscription link.
 
 ### Mandatory channel membership («عضویت اجباری در کانال»)
 - When enabled from the admin panel, non-admin users must join **all** configured
-  channels before using any bot feature. On `/start` the bot sends the normal welcome
-  message, then the join notice with one URL button per channel
-  (default `📢 عضویت در کانال`) and a `✅ عضو شدم` callback button.
+  channels before using any bot feature. On `/start`, a non-member receives **one single
+  message only**: a short combined welcome + join notice
+  (`membership_welcome_join_text`) with one URL button per channel
+  (default `📢 عضویت در کانال`) and a `✅ عضو شدم` callback button. No main menu,
+  date/time/channel/support block or menu buttons are sent yet.
 - Pressing `✅ عضو شدم` calls Telegram `getChatMember`; statuses `member`,
   `administrator`, and `creator` are accepted. If the user is not a member, the bot shows
-  the not-joined alert, keeps the join buttons and does **not** open the menu. Once
-  verified, the success message is shown and the main menu opens.
+  the not-joined alert, keeps only the join message/buttons and does **not** open the
+  menu. Once verified, the join message is edited to the success message and then the
+  normal welcome message + main menu (the same one members get on `/start`) is sent.
+  Already-verified members and admins get the normal welcome + main menu directly on
+  `/start`. The first `/start` still records referral parameters (`/start ref_<id>`),
+  invite counts and the admin new-user notification even when the user is not yet a
+  member; these are not repeated or lost through the join flow.
 - Until verified, **every** message/command/button/callback (`/buy`, `/services`,
   `/wallet`, `/support`, `/cancel`, menu buttons, purchase/trial/wallet callbacks and
   Mini App API calls) is blocked by a global outer middleware and returns the short
@@ -132,9 +139,10 @@ to generate the QR code image sent to customers with their subscription link.
   are blocked. Telegram 429 (`TelegramRetryAfter`) is retried up to 3 attempts with
   capped wait time before falling back.
 - All user-facing texts and button labels are editable in **متن‌ها**:
-  `membership_join_notice_text`, `membership_btn_join`, `membership_btn_check`,
-  `membership_not_joined_text`, `membership_success_text`, `membership_blocked_text`.
-  Defaults match the exact requested Persian texts.
+  `membership_welcome_join_text` (combined `/start` welcome + join text, supports
+  `{name}` / `{first_name}`), `membership_join_notice_text`, `membership_btn_join`,
+  `membership_btn_check`, `membership_not_joined_text`, `membership_success_text`,
+  `membership_blocked_text`. Defaults match the exact requested Persian texts.
 - Admin panel → **تنظیمات** → **«عضویت اجباری در کانال»**:
   - enable/disable switch (default off until configured; enabling requires at least one
     valid channel),
@@ -803,11 +811,13 @@ alternative** — both selectable from the color picker.
    - enable **«فعال بودن عضویت اجباری»**, click **«ذخیره تنظیمات عضویت اجباری»**.
 4. **Optional**: edit the notice/blocked/success/not-joined texts and the two button
    labels in **متن‌ها** (keys listed above). Changes apply without restarting the bot.
-5. **Verify in Telegram**: send `/start` as a non-admin non-member → welcome + join
-   notice buttons; try `/buy` or a menu button → blocked message + join prompt;
-   click `✅ عضو شدم` before joining → not-joined alert; join the channel and click
-   `✅ عضو شدم` → success + main menu; features now work. Admins are always allowed.
-   Leaving the channel blocks the user again after at most the 60-second cache.
+5. **Verify in Telegram**: send `/start` as a non-admin non-member → exactly one
+   combined welcome + join message with the join buttons (no main menu yet); try `/buy`
+   or an old menu button → blocked message + join prompt; click `✅ عضو شدم` before
+   joining → not-joined alert, no menu; join the channel and click `✅ عضو شدم` → success
+   message, then the normal welcome + main menu; `/start` again → normal menu directly;
+   features now work. Admins are always allowed. Leaving the channel blocks the user
+   again after at most the 60-second cache.
 
 ## 4. PasarGuard panel integration
 
@@ -1139,10 +1149,12 @@ Covers:
   with buttons removed, customer refund message with buy-again button; bot admin toggle
   persistence 🟢/🔴 and non-admin rejection for toggle/approve/retry/refund callbacks;
   web settings validation/auth/CSRF and `/transactions` history + `/orders/{id}/refund`.
-- **Runtime test count: 147 tests (`python -m unittest discover -s tests -t .`), all passing.**
-  The mandatory-membership tests cover default-off behavior, `/start` welcome + join
-  buttons, blocking all commands/menu callbacks/purchases before verification, the
-  not-joined/success/verified flow, multi-channel/all-required buttons, admin exemption,
+- **Runtime test count: 148 tests (`python -m unittest discover -s tests -t .`), all passing.**
+  The mandatory-membership tests cover default-off behavior, single-message combined
+  `/start` welcome + join buttons (no main menu for non-members), blocking all
+  commands/menu callbacks/purchases before verification, the not-joined/success/verified
+  flow and direct `/start` for verified members, referral + one-time admin new-user
+  notification through the join flow, multi-channel/all-required buttons, admin exemption,
   60-second cache + leave-channel re-block + force refresh, fallback allow/block with
   rate-limited admin alerts, Telegram 429 retries/exhaustion, Mini App API blocking,
   editable texts, admin API validation/CSRF/auth, test endpoint statuses, and safe
