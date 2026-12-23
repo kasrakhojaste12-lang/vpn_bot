@@ -867,6 +867,7 @@
     if (t === 'confirm_purchase') return 'تأیید خرید';
     if (t === 'discount_code') return 'کد تخفیف';
     if (t === 'wallet_topup') return 'شارژ از کمبود';
+    if (t === 'custom_volume') return 'حجم دلخواه';
     if (t === 'purchase_confirm') return 'صفحه سیستمی';
     return t;
   }
@@ -922,6 +923,7 @@
     if (t === 'confirm_purchase') return true;
     if (t === 'discount_code') return true;
     if (t === 'wallet_topup') return true;
+    if (t === 'custom_volume') return true;
     return t === 'text' || t === 'submenu';
   }
 
@@ -1475,6 +1477,7 @@
         confirm_purchase: 'متن دکمه «تأیید خرید» که در حالت موجودی کافی در صفحه خلاصه پلن نمایش داده می‌شود.',
         discount_code: 'برچسب دکمه «کد تخفیف» در حالت عادی. برچسب حالت حذف کد اعمال‌شده را در فیلد «متن پاسخ» تنظیم کنید.',
         wallet_topup: 'برچسب دکمه شارژ کیف پول که فقط در حالت کمبود موجودی به‌جای دکمه تأیید نمایش داده می‌شود.',
+        custom_volume: 'برچسب دکمه «حجم دلخواه» در لیست پلن‌های حجمی. متن پیام‌ها، حداقل/حداکثر، قیمت هر گیگابایت و مدت در تب «پلن‌ها» قابل تنظیم‌اند.',
       };
       labelHint.textContent = labelHints[t] || '';
 
@@ -1567,6 +1570,12 @@
         localFields.action_key = 'دسته پلن انتخاب‌شده نامعتبر است.';
       }
       if (payload.action_type === 'url' && !payload.url.trim()) localFields.url = 'آدرس لینک الزامی است.';
+      if (payload.action_type === 'custom_volume') {
+        const parentItem = payload.parent_id !== null ? itemById(payload.parent_id) : null;
+        if (!parentItem || parentItem.action_type !== 'plan_list' || parentItem.action_key !== 'volume') {
+          localFields.parent_id = 'گزینه «حجم دلخواه» فقط داخل لیست پلن‌های حجمی قابل تعریف است.';
+        }
+      }
       if (['confirm_purchase', 'discount_code', 'wallet_topup'].includes(payload.action_type)) {
         const parentItem = payload.parent_id !== null ? itemById(payload.parent_id) : null;
         if (!parentItem || parentItem.action_type !== 'purchase_confirm') {
@@ -1681,6 +1690,9 @@
       toast('این دکمه در ربات صفحه دریافت کد تخفیف را باز می‌کند.', '');
     } else if (t === 'wallet_topup') {
       toast('این دکمه فقط در حالت کمبود موجودی نمایش داده می‌شود و جریان شارژ کیف پول را آغاز می‌کند.', '');
+    } else if (t === 'custom_volume') {
+      state.previewPlan = null;
+      goPreview(state.previewPath.concat([eff.id]));
     } else if (t === 'submenu' || t === 'text' || t === 'plan_list') {
       state.previewPlan = null;
       goPreview(state.previewPath.concat([eff.id]));
@@ -1800,6 +1812,11 @@
       chat.appendChild(h('div', { class: 'bubble' }, renderPlaceholders(template, { category_title: viewItem.label })));
       const plans = (state.menuPlans || []).filter((p) => category === 'special' || p.type === category);
       const flow = activeFlowContainer();
+      const cvMeta = meta.custom_volume || {};
+      const cvEnabled = !!(cvMeta.settings && cvMeta.settings.enabled);
+      const customItems = category === 'volume' && cvEnabled
+        ? previewItemsFor(viewItem.id).filter((i) => i.action_type === 'custom_volume' && i.is_active)
+        : [];
       if (plans.length) {
         const rowsWrap = h('div', { class: 'tg-rows' });
         plans.forEach((p) => {
@@ -1814,8 +1831,11 @@
           ));
         });
         chat.appendChild(rowsWrap);
+      }
+      if (customItems.length) appendPreviewRows(chat, customItems);
+      if (plans.length || customItems.length) {
         chat.appendChild(h('div', { class: 'bubble system preview-plan-note' },
-          'این دکمه‌ها از جدول پلن‌ها ساخته می‌شوند؛ برای ویرایش عنوان/قیمت/نوع به تب «پلن‌ها» بروید. روی یک پلن کلیک کنید تا «صفحه تأیید خرید» را ببینید.'));
+          'دکمه‌های پلن‌ها از جدول پلن‌ها ساخته می‌شوند و گزینه «حجم دلخواه» یک آیتم قابل ویرایش در همین درخت منو است. روی هر کدام کلیک کنید تا پیش‌نمایش بعدی را ببینید.'));
       } else {
         chat.appendChild(h('div', { class: 'bubble system' }, 'پلنی در این دسته وجود ندارد.'));
       }
@@ -1868,6 +1888,18 @@
         appendPreviewRows(chat, fallbackItems);
       }
       note = 'این صفحه پس از انتخاب پلن در ربات نمایش داده می‌شود. متن خلاصه پلن، متن کمبود موجودی و همه دکمه‌ها (تأیید/شارژ کیف پول، کد تخفیف، انصراف) از همین‌جا و تب «متن‌های ربات» قابل ویرایش‌اند. با دکمه‌های بالا حالت موجودی کافی و کمبود موجودی را ببینید.';
+    } else if (viewItem.action_type === 'custom_volume') {
+      const cv = meta.custom_volume || {};
+      const cvs = cv.settings || {};
+      const cvt = cv.texts || {};
+      const promptTpl = cvt.custom_volume_prompt_text || '📏 حجم دلخواه خود را به گیگابایت وارد کنید.\n\n🔻 حداقل: {min} گیگابایت\n🔺 حداکثر: {max} گیگابایت';
+      const prompt = String(promptTpl).replaceAll('{min}', String(cvs.min_gb != null ? cvs.min_gb : 10)).replaceAll('{max}', String(cvs.max_gb != null ? cvs.max_gb : 500));
+      chat.appendChild(h('div', { class: 'bubble' }, prompt));
+      chat.appendChild(h('div', { class: 'tg-rows' }, h('div', { class: 'tg-row' },
+        h('button', { class: 'tg-btn', type: 'button', title: cvt.custom_volume_cancel_label || '🔙 انصراف' },
+          cvt.custom_volume_cancel_label || '🔙 انصراف')
+      )));
+      note = 'این گزینه با کلیک روی «حجم دلخواه» نمایش داده می‌شود. متن پیام، پیام‌های خطا، قالب عنوان پلن و برچسب دکمه انصراف از تب «متن‌ها» و حداقل/حداکثر/قیمت/مدت از بخش «حجم دلخواه» در تب «پلن‌ها» قابل ویرایش‌اند.';
     } else if (viewItem.action_type === 'builtin') {
       chat.appendChild(h('div', { class: 'bubble system' }, 'اکشن داخلی ربات: ' + builtinLabel(viewItem.action_key)));
     } else if (viewItem.action_type === 'url' || viewItem.action_type === 'webapp') {
@@ -2206,7 +2238,14 @@
         h('td', { class: 'mono' }, '#' + t.id),
         showUser ? h('td', null, h('bdi', null, t.first_name || t.username || '—'), h('small', { class: 'mono customer-id' }, String(t.user_id))) : null,
         h('td', null, TX_TYPE_LABEL[t.type] || t.type),
-        h('td', null, t.plan_title || t.plan_key || '—'),
+        h('td', null,
+          h('div', null, t.plan_title || t.plan_key || '—'),
+          (t.plan_type === 'custom_volume' || t.plan_key === 'custom_volume') && t.volume_gb != null
+            ? h('div', { class: 'muted', style: { fontSize: '12px', marginTop: '2px', whiteSpace: 'normal' } },
+                'حجم دلخواه: ' + fa(t.volume_gb) + ' گیگابایت' +
+                (t.price_per_gb != null ? ' • هر گیگابایت: ' + fmtToman(t.price_per_gb) : ''))
+            : null
+        ),
         h('td', null,
           h('strong', null, t.type === 'purchase' || t.amount ? fmtToman(t.amount) : '—'),
           t.discount_code ? h('div', { class: 'muted', style: { fontSize: '12px', marginTop: '2px' } },
@@ -3131,10 +3170,170 @@
     );
   }
 
+  function customDurationLabel(days) {
+    const n = Number(days) || 0;
+    if (n <= 0) return 'بدون انقضا';
+    if (n % 30 === 0) return String(n / 30) + ' ماهه';
+    return String(n) + ' روزه';
+  }
+
+  function fillTemplate(tpl, values) {
+    let out = String(tpl || '');
+    Object.entries(values || {}).forEach(([key, value]) => {
+      out = out.split('{' + key + '}').join(String(value));
+    });
+    return out;
+  }
+
+  function buildCustomVolumeSettingsCard(payload, menuItems, meta, content) {
+    const settings = payload.settings || {};
+    const texts = payload.texts || {};
+    const limits = payload.limits || {};
+    const mkNum = (id, value, min, max, label) => {
+      const inp = h('input', { class: 'input mono', id, type: 'number', min: String(min), max: String(max), step: '1', dir: 'ltr' });
+      inp.value = value != null ? String(value) : '';
+      return { inp, field: h('div', { class: 'field' }, h('label', { for: id }, label), inp) };
+    };
+    const enabledInput = h('input', { type: 'checkbox', id: 'cv-enabled' });
+    enabledInput.checked = !!settings.enabled;
+    const minField = mkNum('cv-min-gb', settings.min_gb, limits.min_gb || 1, limits.max_gb || 1000000, 'حداقل حجم (گیگابایت)');
+    const maxField = mkNum('cv-max-gb', settings.max_gb, limits.min_gb || 1, limits.max_gb || 1000000, 'حداکثر حجم (گیگابایت)');
+    const priceField = mkNum('cv-price-per-gb', settings.price_per_gb, 1, limits.price_per_gb || 1000000000, 'قیمت هر گیگابایت (تومان)');
+    const daysField = mkNum('cv-duration-days', settings.duration_days, 1, limits.duration_days || 3650, 'مدت اعتبار سرویس (روز)');
+    const errBox = h('div', { class: 'error-box hidden', id: 'cv-error', style: { marginBottom: '10px' }, role: 'alert' });
+    const previewEl = h('div', { class: 'phone-chat', id: 'cv-preview', style: { marginTop: '10px', gap: '8px' } });
+    const flow = (menuItems || []).find((i) => i.action_type === 'purchase_confirm' && i.is_active);
+    const flowChildren = flow
+      ? (menuItems || []).filter((i) => i.parent_id === flow.id && i.is_active).slice().sort((a, b) => (a.sort_order - b.sort_order) || (a.id - b.id))
+      : [];
+    const promptTpl = texts.custom_volume_prompt_text || '📏 حجم دلخواه خود را به گیگابایت وارد کنید.\n\n🔻 حداقل: {min} گیگابایت\n🔺 حداکثر: {max} گیگابایت\n\nفقط عدد را بفرستید. مثال: 50';
+    const titleTpl = texts.custom_volume_title_format || '📊 سرویس حجمی | {volume} گیگابایت | {duration}';
+    const cancelTpl = texts.custom_volume_cancel_label || '🔙 انصراف';
+    const confirmTpl = (flow && flow.response_text) || meta.default_plan_summary || '📦 پلن انتخابی: {plan_title}\n💵 قیمت: {plan_price}\n💰 موجودی فعلی کیف پول شما: {balance}\n\nدر صورت تایید، مبلغ فوق از کیف پول شما کسر می‌شود.';
+    const numOr = (inp, fallback) => {
+      const n = Number(inp.value);
+      return Number.isFinite(n) && n > 0 ? Math.trunc(n) : fallback;
+    };
+    const botToman = (n) => String(Math.trunc(Number(n) || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, '٬') + ' تومان';
+    function updatePreview() {
+      const low = numOr(minField.inp, settings.min_gb != null ? settings.min_gb : 10);
+      const highRaw = numOr(maxField.inp, settings.max_gb != null ? settings.max_gb : 500);
+      const high = Math.max(low, highRaw);
+      const ppg = numOr(priceField.inp, settings.price_per_gb != null ? settings.price_per_gb : 3500);
+      const days = numOr(daysField.inp, settings.duration_days != null ? settings.duration_days : 30);
+      const sample = Math.max(low, Math.min(50, high));
+      const title = fillTemplate(titleTpl, {
+        volume: String(sample),
+        days: String(days),
+        duration: customDurationLabel(days),
+      });
+      const price = sample * ppg;
+      const priceText = botToman(price);
+      const prompt = fillTemplate(promptTpl, { min: String(low), max: String(high) });
+      const balance = Math.max(price, 10000);
+      const confirmText = renderPlaceholders(confirmTpl, {
+        plan_title: title,
+        plan_price: priceText,
+        price: priceText,
+        final_price: priceText,
+        original_price: priceText,
+        balance: botToman(balance),
+        plan_duration: customDurationLabel(days),
+        shortage: botToman(0),
+      });
+      const visibleFlow = flowChildren.filter((i) => i.action_type !== 'wallet_topup');
+      const buttons = visibleFlow.length
+        ? visibleFlow
+        : [
+            { label: '✅ تایید و پرداخت از کیف پول', color: 'default', action_type: 'confirm_purchase' },
+            { label: '🏷 کد تخفیف', color: 'default', action_type: 'discount_code' },
+            { label: '🔙 انصراف', color: 'default', action_type: 'goto' },
+          ];
+      const buttonRows = h('div', { class: 'tg-rows' });
+      buttons.forEach((item) => {
+        const r = colorRender(item.color || 'default');
+        const label = ((r.emoji ? r.emoji + ' ' : '') + (item.label || '')).trim();
+        buttonRows.appendChild(h('div', { class: 'tg-row' },
+          h('button', { class: 'tg-btn' + (r.native ? ' native-' + r.native : ''), type: 'button' }, label)));
+      });
+      previewEl.replaceChildren(
+        h('div', { class: 'preview-section-title' }, 'پیش‌نمایش پیام ورود حجم (نمونه: ' + fa(sample) + ' گیگابایت)'),
+        h('div', { class: 'bubble' }, prompt),
+        h('div', { class: 'tg-rows' }, h('div', { class: 'tg-row' },
+          h('button', { class: 'tg-btn', type: 'button' }, cancelTpl))),
+        h('div', { class: 'preview-section-title' }, 'پیش‌نمایش صفحه تأیید خرید'),
+        h('div', { class: 'bubble' }, confirmText),
+        buttonRows
+      );
+    }
+    [enabledInput, minField.inp, maxField.inp, priceField.inp, daysField.inp].forEach((el) => {
+      el.addEventListener('input', updatePreview);
+      el.addEventListener('change', updatePreview);
+    });
+    updatePreview();
+    const saveBtn = h('button', { class: 'btn', id: 'cv-save', type: 'button' }, 'ذخیره تنظیمات حجم دلخواه');
+    saveBtn.addEventListener('click', async () => {
+      errBox.classList.add('hidden');
+      const low = Number(minField.inp.value);
+      const high = Number(maxField.inp.value);
+      const ppg = Number(priceField.inp.value);
+      const days = Number(daysField.inp.value);
+      const fields = {};
+      if (!Number.isInteger(low) || low < 1) fields.min_gb = 'حداقل حجم باید عدد صحیح مثبت باشد.';
+      if (!Number.isInteger(high) || high < 1) fields.max_gb = 'حداکثر حجم باید عدد صحیح مثبت باشد.';
+      if (Number.isInteger(low) && Number.isInteger(high) && low > high) fields.min_gb = 'حداقل حجم نمی‌تواند بیشتر از حداکثر باشد.';
+      if (!Number.isInteger(ppg) || ppg < 1) fields.price_per_gb = 'قیمت هر گیگابایت باید عدد صحیح مثبت باشد.';
+      if (!Number.isInteger(days) || days < 1) fields.duration_days = 'مدت اعتبار باید عدد صحیح مثبت باشد.';
+      if (Object.keys(fields).length) {
+        errBox.textContent = Object.values(fields).join(' ');
+        errBox.classList.remove('hidden');
+        return;
+      }
+      saveBtn.disabled = true;
+      try {
+        const res = await api('/custom-volume', {
+          method: 'PUT',
+          body: { enabled: enabledInput.checked, min_gb: low, max_gb: high, price_per_gb: ppg, duration_days: days },
+        });
+        if (state.meta) state.meta.custom_volume = res;
+        toast('تنظیمات حجم دلخواه ذخیره شد و بلافاصله در ربات اعمال می‌شود.', 'ok');
+        updatePreview();
+      } catch (err) {
+        const msg = (err.fields && Object.values(err.fields).join(' ')) || err.message || 'خطا در ذخیره';
+        errBox.textContent = msg;
+        errBox.classList.remove('hidden');
+      } finally {
+        saveBtn.disabled = false;
+      }
+    });
+    return h('section', { class: 'card', id: 'custom-volume-settings-card', style: { marginBottom: '16px' } },
+      h('div', { class: 'card-head' },
+        h('h2', null, 'حجم دلخواه'),
+        h('span', { class: 'badge ' + (settings.enabled ? 'green' : 'red'), id: 'cv-status-badge' }, settings.enabled ? 'فعال' : 'غیرفعال')
+      ),
+      h('p', { class: 'hint' },
+        'گزینه «حجم دلخواه» در لیست پلن‌های حجمی نمایش داده می‌شود و کاربر حجم را به گیگابایت وارد می‌کند. قیمت به‌صورت سرور و از حاصل «حجم × قیمت هر گیگابایت» محاسبه می‌شود. برچسب دکمه، رنگ، ترتیب و فعال‌بودن گزینه در تب «منو و دکمه‌ها» (زیر دسته حجمی) قابل مدیریت است و متن پیام‌ها/قالب عنوان در تب «متن‌ها» قابل ویرایش‌اند.'
+      ),
+      h('label', { class: 'check-row', style: { marginBottom: '10px' } }, enabledInput,
+        h('span', null, 'فعال بودن گزینه «حجم دلخواه» در ربات')),
+      h('div', { class: 'settings-fields' }, minField.field, maxField.field, priceField.field, daysField.field),
+      errBox,
+      h('div', { class: 'settings-actions' },
+        saveBtn,
+        h('button', { class: 'btn ghost', type: 'button', onClick: () => switchTab('texts') }, 'ویرایش متن‌های حجم دلخواه'),
+        h('button', { class: 'btn ghost', type: 'button', onClick: () => switchTab('menu') }, 'مدیریت دکمه حجم دلخواه در منو')
+      ),
+      previewEl
+    );
+  }
+
   async function renderPlansTab(content) {
-    const data = await api('/plans');
+    const [data, cvData, menuData, meta] = await Promise.all([
+      api('/plans'), api('/custom-volume'), api('/menu'), api('/meta'),
+    ]);
     if (state.tab !== 'plans' || !content.isConnected) return;
     state.plans = data.plans || [];
+    const customCard = buildCustomVolumeSettingsCard(cvData, menuData.items || [], meta, content);
     content.replaceChildren(
       h('div', { class: 'card-head' },
         h('h2', null, 'پلن‌های فروش'),
@@ -3147,6 +3346,7 @@
         'تغییرات پلن‌ها بلافاصله در ربات و فروشگاه Mini App اعمال می‌شود. دکمه‌های پلن‌ها در زیرمنوهای «خرید سرویس» (دسته‌های «نامگذاری/نامحدود»، «حجمی» و «پیشنهاد ویژه») به‌صورت خودکار از همین جدول ساخته می‌شوند: ' +
         'دسته «نامحدود» پلن‌های نوع unlimited، دسته «حجمی» پلن‌های نوع volume و دسته «پیشنهاد ویژه» همه پلن‌ها را نمایش می‌دهد. برای تغییر متن/رنگ دکمه‌های دسته‌ها و صفحه تأیید خرید به تب «منو و دکمه‌ها» بروید.'
       ),
+      customCard,
       state.plans.length
         ? h('div', { class: 'tiles' }, state.plans.map((p) => buildPlanCard(p, content)))
         : h('div', { class: 'empty' }, 'هنوز پلنی تعریف نشده است.')
@@ -3294,6 +3494,7 @@
   }
 
   function planTitleByKey(key) {
+    if (key === 'custom_volume') return '📏 حجم دلخواه (پلن حجمی پویا)';
     const plan = (state.plans || []).find((p) => p.plan_key === key);
     return plan ? plan.title : key;
   }
@@ -3401,6 +3602,9 @@
 
     const selectedPlans = new Set((isEdit && discount.allowed_plans) ? discount.allowed_plans.map(String) : []);
     const choices = [...state.plans];
+    if (!choices.some((p) => p.plan_key === 'custom_volume')) {
+      choices.push({ plan_key: 'custom_volume', title: '📏 حجم دلخواه (پلن حجمی پویا)' });
+    }
     for (const key of selectedPlans) {
       if (!choices.some((p) => p.plan_key === key)) {
         choices.push({ plan_key: key, title: 'پلن حذف‌شده — برای ذخیره تیک را بردارید' });

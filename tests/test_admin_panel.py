@@ -391,7 +391,7 @@ class ApiMenuTests(BasePanelTest):
 
     async def test_default_menu_migrated(self):
         items = await self.get_items()
-        self.assertEqual(len(items), 18)
+        self.assertEqual(len(items), 19)
         root = sorted([i for i in items if i["parent_id"] is None], key=lambda i: (i["sort_order"], i["id"]))
         self.assertEqual([i["label"] for i in root], [
             "🛒 خرید سرویس", "📦 سرویس‌های من", "♻️ تمدید سرویس", "💰 کیف پول + شارژ",
@@ -426,10 +426,14 @@ class ApiMenuTests(BasePanelTest):
         self.assertTrue(all(i["parent_id"] is None for i in items if i["id"] in [r["id"] for r in root]))
         # والدهای دارای فرزند فقط از نوع‌های parent_capable هستند
         child_parents = {i["parent_id"] for i in items if i["parent_id"] is not None}
-        self.assertEqual(child_parents, {buy["id"], flow["id"], root[3]["id"]})
+        volume_cat = buy_children[1]
+        self.assertEqual(child_parents, {buy["id"], flow["id"], root[3]["id"], volume_cat["id"]})
         wallet_child = next(i for i in items if i["parent_id"] == root[3]["id"])
         self.assertEqual((wallet_child["label"], wallet_child["action_type"], wallet_child["action_key"]),
                          ("💳 شارژ کیف پول", "builtin", "start_charge"))
+        cv_child = next(i for i in items if i["parent_id"] == volume_cat["id"])
+        self.assertEqual((cv_child["label"], cv_child["action_type"], cv_child["color"], cv_child["is_active"]),
+                         ("📏 حجم دلخواه", "custom_volume", "default", 1))
 
     async def test_meta_contains_tree_metadata(self):
         res = await self.req("GET", "/meta")
@@ -437,10 +441,10 @@ class ApiMenuTests(BasePanelTest):
         meta = await res.json()
         type_keys = [t["key"] for t in meta["action_types"]]
         for key in ["text", "submenu", "builtin", "plan_list", "goto", "url", "webapp",
-                    "confirm_purchase", "purchase_confirm"]:
+                    "confirm_purchase", "purchase_confirm", "custom_volume"]:
             self.assertIn(key, type_keys)
         self.assertIn("purchase_confirm", meta["system_container_types"])
-        self.assertEqual(meta["parent_capable_types"], ["submenu", "purchase_confirm"])
+        self.assertEqual(meta["parent_capable_types"], ["submenu", "purchase_confirm", "plan_list"])
         self.assertEqual(meta["goto_target_types"], ["submenu", "text", "plan_list"])
         self.assertEqual([c["key"] for c in meta["plan_categories"]], ["unlimited", "volume", "special"])
         self.assertIn("preview_welcome", meta)
@@ -966,7 +970,7 @@ class MenuMigrationTests(unittest.IsolatedAsyncioTestCase):
         await db.init_db()  # idempotent
 
         items = await db.get_all_menu_items()
-        self.assertEqual(len(items), 19)
+        self.assertEqual(len(items), 20)
         by_label = {i["label"]: i for i in items}
         buy = by_label["🛒 خرید ویژه"]
         self.assertEqual(buy["action_type"], "submenu")
@@ -1157,7 +1161,8 @@ def get_shared_dispatcher():
     """Dispatcher مشترک تست‌ها (روترها singleton هستند و فقط یک بار attach می‌شوند)"""
     global _SHARED_DP
     if _SHARED_DP is None:
-        from handlers import admin_handlers, common_handlers, membership_handlers, referral_handlers
+        from handlers import (admin_handlers, common_handlers, custom_volume_handlers,
+                              membership_handlers, referral_handlers)
         from middlewares import BanCheckMiddleware, MembershipGateMiddleware
         dp = Dispatcher(storage=MemoryStorage(), events_isolation=SimpleEventIsolation())
         # همان میان‌افزارها و ترتیب main.py
@@ -1172,6 +1177,7 @@ def get_shared_dispatcher():
         dp.include_router(referral_handlers.router)
         dp.include_router(wallet_handlers.router)
         dp.include_router(purchase_handlers.router)
+        dp.include_router(custom_volume_handlers.router)
         dp.include_router(trial_handlers.router)
         dp.include_router(user_handlers.router)
         _SHARED_DP = dp
@@ -1336,10 +1342,13 @@ class BotReflectionTests(BasePanelTest):
         edit = self.last_method("EditMessageText")
         self.assertEqual(edit["payload"]["text"], "دسته‌بندی: حجمی\nیک پلن را انتخاب کنید:")
         rows = self.keyboard_rows(edit)
-        self.assertEqual(len(rows), 5)  # ۴ پلن حجمی + بازگشت
-        self.assertEqual([r[0]["callback_data"] for r in rows[:4]],
-                         ["plan:vol_30", "plan:vol_40", "plan:vol_50", "plan:vol_100"])
+        self.assertEqual(len(rows), 6)  # ۴ پلن حجمی + حجم دلخواه + بازگشت
+        custom_btn = next(i for i in items if i["action_type"] == "custom_volume")
+        self.assertEqual([r[0]["callback_data"] for r in rows[:5]],
+                         ["plan:vol_30", "plan:vol_40", "plan:vol_50", "plan:vol_100",
+                          f"dm:{custom_btn['id']}"])
         self.assertEqual(rows[0][0]["text"], f"۳۰ گیگابایت - 30 روزه - {config.format_toman(90000)}")
+        self.assertEqual(rows[4][0]["text"], "📏 حجم دلخواه")
         self.assertEqual(rows[-1][0]["callback_data"], f"db:{buy['id']}")
         self.assertEqual(rows[-1][0]["text"], "🔙 بازگشت")
 

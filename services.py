@@ -15,6 +15,7 @@ import time
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramNotFound, TelegramRetryAfter
 
+import custom_volume
 import database as db
 import menu_service
 import config
@@ -60,7 +61,8 @@ async def buy_plan_detailed(bot: Bot, telegram_id: int, plan_key: str,
                            expected_amount: int | None = None,
                            renewal_username: str | None = None,
                            expected_plan: dict | None = None,
-                           renewal_source_id: int | None = None) -> dict:
+                           renewal_source_id: int | None = None,
+                           custom_volume_gb: int | None = None) -> dict:
     """خرید پلن از کیف پول و برگرداندن جزئیات کامل نتیجه.
 
     مبلغ در این مرحله از کیف پول کسر نمی‌شود؛ به‌صورت اتمیک «رزرو (هولد)» می‌شود
@@ -71,13 +73,39 @@ async def buy_plan_detailed(bot: Bot, telegram_id: int, plan_key: str,
     اگر idempotency_key تکراری برای همین کاربر بیاید (double-tap/درخواست تکراری)،
     همان سفارش قبلی برگردانده می‌شود و سفارش/سرویس دوم ساخته نمی‌شود.
     """
-    plan = await db.get_plan(plan_key)
-    if not plan:
-        # A retry can arrive after the admin retired the plan.
-        previous = await db.get_transaction_by_idempotency_key(telegram_id, idempotency_key)
-        if previous and previous.get("plan_key") == plan_key:
-            return _duplicate_order(previous)
-        raise ServiceError("پلن یافت نشد.")
+    if str(plan_key) == custom_volume.CUSTOM_PLAN_KEY:
+        # حجم از ورودی معتبرشده/state می‌آید؛ قیمت، مدت و عنوان همیشه از تنظیمات فعلی سرور.
+        async def duplicate_previous():
+            previous = await db.get_transaction_by_idempotency_key(telegram_id, idempotency_key)
+            if previous and previous.get("plan_key") == plan_key:
+                return _duplicate_order(previous)
+            return None
+
+        if type(custom_volume_gb) is not int or custom_volume_gb < 1:
+            previous = await duplicate_previous()
+            if previous:
+                return previous
+            raise ServiceError("حجم دلخواه نامعتبر است.")
+        settings = await custom_volume.get_settings()
+        if not settings.get("enabled"):
+            previous = await duplicate_previous()
+            if previous:
+                return previous
+            raise ServiceError(await custom_volume.disabled_text())
+        plan = await custom_volume.plan_for_volume(custom_volume_gb, settings=settings)
+        if not plan:
+            previous = await duplicate_previous()
+            if previous:
+                return previous
+            raise ServiceError(await custom_volume.out_of_range_text(settings))
+    else:
+        plan = await db.get_plan(plan_key)
+        if not plan:
+            # A retry can arrive after the admin retired the plan.
+            previous = await db.get_transaction_by_idempotency_key(telegram_id, idempotency_key)
+            if previous and previous.get("plan_key") == plan_key:
+                return _duplicate_order(previous)
+            raise ServiceError("پلن یافت نشد.")
 
     original_price = int(plan["price"])
     final_price = original_price
@@ -275,10 +303,18 @@ async def renew_plan_detailed(bot: Bot, telegram_id: int, old_tx_id: int,
         raise ServiceError("سرویس یافت نشد.")
     # Empty target = legacy manual service; never guess a different account.
     target = str((record or {}).get("panel_username") or "")
+    custom_volume_gb = None
+    if old_tx["plan_key"] == custom_volume.CUSTOM_PLAN_KEY:
+        old_plan = await db.get_order_plan(old_tx) or {}
+        raw_volume = old_plan.get("volume_gb", old_tx.get("volume_gb"))
+        if not isinstance(raw_volume, int) or isinstance(raw_volume, bool) or raw_volume <= 0:
+            raise ServiceError("حجم سرویس برای تمدید مشخص نیست.")
+        custom_volume_gb = int(raw_volume)
     return await buy_plan_detailed(
         bot, telegram_id, old_tx["plan_key"], username,
         idempotency_key=idempotency_key, expected_amount=expected_amount,
         renewal_username=target, renewal_source_id=old_tx_id, expected_plan=expected_plan,
+        custom_volume_gb=custom_volume_gb,
     )
 
 
@@ -423,12 +459,19 @@ async def approve_charge(bot: Bot, tx_id: int, amount: int) -> int:
         pending = await db.get_pending_purchase(uid)
         plan_title = ""
         if pending is not None:
-            plan = await db.get_plan(pending["plan_key"])
-            if plan is None:
-                await db.clear_pending_purchase(uid)
-                pending = None
+            if pending["plan_key"] == custom_volume.CUSTOM_PLAN_KEY:
+                if await custom_volume.pending_volume(pending) is None:
+                    await db.clear_pending_purchase(uid)
+                    pending = None
+                else:
+                    plan_title = html.escape(await custom_volume.pending_title(pending))
             else:
-                plan_title = html.escape(str(plan.get("title") or pending["plan_key"]))
+                plan = await db.get_plan(pending["plan_key"])
+                if plan is None:
+                    await db.clear_pending_purchase(uid)
+                    pending = None
+                else:
+                    plan_title = html.escape(str(plan.get("title") or pending["plan_key"]))
         if pending is not None:
             text = await menu_service.text(
                 "charge_approved_pending_text",

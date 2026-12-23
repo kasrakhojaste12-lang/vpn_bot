@@ -37,10 +37,11 @@ class AdminWalletManageStates(StatesGroup):
 
 
 class PurchaseStates(StatesGroup):
-    """جریان خرید: صفحه تأیید و ورود کد تخفیف"""
+    """جریان خرید: صفحه تأیید، ورود کد تخفیف و ورود حجم دلخواه"""
     confirm = State()               # روی صفحه تأیید خرید؛ پذیرش متن به‌عنوان کد تخفیف
     waiting_discount_code = State() # پس از زدن دکمه کد تخفیف، منتظر متن کد
     renew = State()                 # تأیید قیمت تمدید
+    custom_volume = State()         # منتظر ورود عدد حجم دلخواه (گیگابایت)
 
 
 class BroadcastStates(StatesGroup):

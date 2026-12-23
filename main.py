@@ -26,6 +26,7 @@ from handlers import (
     user_handlers,
     wallet_handlers,
     purchase_handlers,
+    custom_volume_handlers,
     referral_handlers,
     common_handlers,
     dynamic_handlers,
@@ -86,6 +87,7 @@ async def main():
     dp.include_router(referral_handlers.router)
     dp.include_router(wallet_handlers.router)
     dp.include_router(purchase_handlers.router)
+    dp.include_router(custom_volume_handlers.router)
     dp.include_router(trial_handlers.router)
     dp.include_router(user_handlers.router)
 

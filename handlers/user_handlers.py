@@ -188,7 +188,7 @@ async def build_my_services_message(user_id: int) -> str:
             return await menu_service.text("my_services_empty_text")
         lines = [await menu_service.text("my_services_header")]
         for p in purchases:
-            plan = await db.get_plan(p["plan_key"])
+            plan = await db.get_order_plan(p)
             title = plan.get("title", p["plan_key"]) if plan else p["plan_key"]
             lines.append(f"• {title} - {format_toman(p['amount'])} - تاریخ: {p['created_at'][:10]}")
         return "\n".join(lines)

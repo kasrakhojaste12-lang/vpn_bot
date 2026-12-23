@@ -451,12 +451,12 @@ async def run():
 
             # ---------- 2) Menu tab: font + full tree + interactive preview ----------
             await cdp.evaluate("document.querySelector('.tab[data-tab=menu]').click()")
-            await cdp.wait_for("document.querySelectorAll('#menu-tree .tree-row').length === 18")
+            await cdp.wait_for("document.querySelectorAll('#menu-tree .tree-row').length === 19")
             await cdp.evaluate(SET_VALUE_JS)
             preview_buttons = await cdp.evaluate("document.querySelectorAll('#preview-chat .tg-btn').length")
             assert preview_buttons == 8, preview_buttons
             await cdp.evaluate("__themeAudit('dark')")
-            print("✓ منوی پیش‌فرض: 18 گزینه در درخت (شامل زیرمنوها)، 8 دکمه در پیش‌نمایش اصلی")
+            print("✓ منوی پیش‌فرض: 19 گزینه در درخت (شامل زیرمنوها)، 8 دکمه در پیش‌نمایش اصلی")
 
             # فونت استعداد (self-hosted)
             font_info = await cdp.evaluate("""(async () => {
@@ -484,7 +484,8 @@ async def run():
             await cdp.evaluate("__previewClick('حجمی')")
             await cdp.wait_for("document.querySelector('#preview-chat .bubble').textContent.includes('دسته‌بندی: حجمی')")
             vol_preview = await cdp.evaluate("__previewTexts()")
-            assert len(vol_preview) == 5 and '۳۰ گیگابایت - 30 روزه - 90٬000 تومان' == vol_preview[0] and vol_preview[-1] == "🔙 بازگشت", vol_preview
+            assert (len(vol_preview) == 6 and '۳۰ گیگابایت - 30 روزه - 90٬000 تومان' == vol_preview[0]
+                    and vol_preview[-2] == "📏 حجم دلخواه" and vol_preview[-1] == "🔙 بازگشت"), vol_preview
             await cdp.screenshot(shots / "03_preview_plan_list.png")
             await cdp.evaluate("__previewClick('۳۰ گیگابایت')")
             await cdp.wait_for("document.querySelector('#preview-chat .bubble').textContent.includes('پلن انتخابی: ۳۰ گیگابایت')")
@@ -537,7 +538,7 @@ async def run():
             await cdp.wait_for("__previewTexts().some(t => t === '🟡 🔥 پیشنهاد امروز')")
             await cdp.screenshot(shots / "04_menu_add_subbutton.png")
             await cdp.evaluate("__clickText('button', 'ساخت گزینه')")
-            await cdp.wait_for("document.querySelectorAll('#menu-tree .tree-row').length === 19")
+            await cdp.wait_for("document.querySelectorAll('#menu-tree .tree-row').length === 20")
             await cdp.wait_for("document.querySelector('#preview-path').textContent.trim() === 'منوی اصلی › 🛒 خرید سرویس'")
             await cdp.wait_for("__previewTexts().includes('🟡 🔥 پیشنهاد امروز')")
             # کلیک روی زیردکمه جدید در پیش‌نمایش → ورود به زیرمنوی خالی (فقط دکمه بازگشت به خرید)
@@ -558,7 +559,7 @@ async def run():
             await cdp.evaluate("__setValue('#f-type', 'submenu')")
             await cdp.evaluate("__setValue('#f-response', 'سطح سوم')")
             await cdp.evaluate("__clickText('button', 'ساخت گزینه')")
-            await cdp.wait_for("document.querySelectorAll('#menu-tree .tree-row').length === 20")
+            await cdp.wait_for("document.querySelectorAll('#menu-tree .tree-row').length === 21")
             await cdp.wait_for("!!__menuRow('📚 راهنمای ویژه')")
             await cdp.wait_for("document.querySelector('#preview-path').textContent.includes('پیشنهاد امروز')")
             await cdp.wait_for("__previewTexts().includes('📚 راهنمای ویژه')")
@@ -607,7 +608,7 @@ async def run():
             await cdp.evaluate("__previewClick('📊 حجمی ویژه')")
             await cdp.wait_for("document.querySelector('#preview-chat .bubble').textContent.trim() === 'پلن‌های 📊 حجمی ویژه:'")
             plan_preview = await cdp.evaluate("__previewTexts()")
-            assert len(plan_preview) == 5 and "۳۰ گیگابایت" in plan_preview[0] and plan_preview[-1] == "🔙 بازگشت", plan_preview
+            assert len(plan_preview) == 6 and "۳۰ گیگابایت" in plan_preview[0] and plan_preview[-2] == "📏 حجم دلخواه" and plan_preview[-1] == "🔙 بازگشت", plan_preview
             await cdp.screenshot(shots / "07_preview_renamed_category.png")
             await cdp.evaluate("__previewClick('بازگشت')")
             await cdp.wait_for("document.querySelector('#preview-path').textContent.trim() === 'منوی اصلی › 🛒 خرید سرویس'")
@@ -634,7 +635,7 @@ async def run():
             assert "زیرگزینه نیز همراه آن حذف می‌شود" in delete_msg, delete_msg
             await cdp.screenshot(shots / "08_delete_confirm.png")
             await cdp.evaluate("__clickText('.modal-overlay button', 'حذف')")
-            await cdp.wait_for("document.querySelectorAll('#menu-tree .tree-row').length === 18")
+            await cdp.wait_for("document.querySelectorAll('#menu-tree .tree-row').length === 19")
             await cdp.wait_for("!__menuRow('🔥 پیشنهاد امروز') && !__menuRow('📚 راهنمای ویژه')")
             await cdp.wait_for("!__previewTexts().some(t => t.includes('پیشنهاد امروز'))")
             print("✓ حذف زیرمنوی اضافه‌شده با دیالوگ تایید (حذف آبشاری زیرِ زیردکمه)")
@@ -658,7 +659,7 @@ async def run():
               };
             })()""" % buy_id, await_promise=True)
             print("  وضعیت ذخیره‌شده منو:", json.dumps(api_check, ensure_ascii=False))
-            assert api_check["total"] == 18 and api_check["rootCount"] == 9, api_check
+            assert api_check["total"] == 19 and api_check["rootCount"] == 9, api_check
             assert api_check["buyType"] == "submenu", api_check
             assert api_check["kids"] == [
                 {"label": "نامگذاری", "type": "plan_list"},
@@ -691,6 +692,30 @@ async def run():
             # ---------- 4) Plans tab ----------
             await cdp.evaluate("document.querySelector('.tab[data-tab=plans]').click()")
             await cdp.wait_for("document.querySelectorAll('.plan-card').length >= 6")
+            await cdp.wait_for("!!document.querySelector('#custom-volume-settings-card')")
+            cv_defaults = await cdp.evaluate("""(() => ({
+              enabled: document.querySelector('#cv-enabled').checked,
+              min: document.querySelector('#cv-min-gb').value,
+              max: document.querySelector('#cv-max-gb').value,
+              price: document.querySelector('#cv-price-per-gb').value,
+              days: document.querySelector('#cv-duration-days').value,
+              bubbles: [...document.querySelectorAll('#cv-preview .bubble')].map(b => b.textContent),
+              buttons: [...document.querySelectorAll('#cv-preview .tg-btn')].map(b => b.textContent.trim()),
+            }))()""")
+            assert (cv_defaults["enabled"], cv_defaults["min"], cv_defaults["max"], cv_defaults["price"], cv_defaults["days"]) == (True, "10", "500", "3500", "30"), cv_defaults
+            assert len(cv_defaults["bubbles"]) == 2, cv_defaults
+            assert "حداقل: 10 گیگابایت" in cv_defaults["bubbles"][0] and "حداکثر: 500 گیگابایت" in cv_defaults["bubbles"][0], cv_defaults
+            assert "سرویس حجمی | 50 گیگابایت | 1 ماهه" in cv_defaults["bubbles"][1] and "175٬000 تومان" in cv_defaults["bubbles"][1], cv_defaults
+            assert "🔙 انصراف" in cv_defaults["buttons"] and "✅ تایید و پرداخت از کیف پول" in cv_defaults["buttons"], cv_defaults
+            await cdp.evaluate(SET_VALUE_JS)
+            await cdp.evaluate("document.querySelector('#cv-price-per-gb').value = '4000'; document.querySelector('#cv-price-per-gb').dispatchEvent(new Event('input', {bubbles: true}))")
+            await cdp.wait_for("[...document.querySelectorAll('#cv-preview .bubble')].some(b => b.textContent.includes('200٬000 تومان'))")
+            await cdp.evaluate("document.querySelector('#cv-price-per-gb').value = '3500'; document.querySelector('#cv-price-per-gb').dispatchEvent(new Event('input', {bubbles: true}))")
+            await cdp.evaluate("document.querySelector('#cv-save').click()")
+            await cdp.wait_for("document.querySelector('#toast').textContent.includes('تنظیمات حجم دلخواه ذخیره شد')")
+            await cdp.evaluate("__themeAudit('dark')")
+            await cdp.screenshot(shots / "09b_custom_volume_settings.png")
+            print("✓ بخش تنظیمات حجم دلخواه: مقادیر پیش‌فرض، پیش‌نمایش زنده پیام/قیمت و ذخیره")
             plans_before = await cdp.evaluate("document.querySelectorAll('.plan-card').length")
             await cdp.evaluate("__clickText('button', 'افزودن پلن')")
             await cdp.wait_for("!!document.querySelector('.modal-overlay')")
@@ -1027,7 +1052,7 @@ async def run():
 
             # ---------- 7) Mobile view of menu tab ----------
             await cdp.evaluate("document.querySelector('.tab[data-tab=menu]').click()")
-            await cdp.wait_for("document.querySelectorAll('#menu-tree .tree-row').length === 18")
+            await cdp.wait_for("document.querySelectorAll('#menu-tree .tree-row').length === 19")
             await cdp.evaluate(SET_VALUE_JS)
             await cdp.send("Emulation.setDeviceMetricsOverride", {"width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": True})
             await asyncio.sleep(0.4)
@@ -1074,7 +1099,7 @@ async def run():
             await asyncio.sleep(0.3)
             light_tabs = [
                 ("overview", "!!document.querySelector('.stats-grid')"),
-                ("menu", "document.querySelectorAll('#menu-tree .tree-row').length >= 18"),
+                ("menu", "document.querySelectorAll('#menu-tree .tree-row').length >= 19"),
                 ("texts", "document.querySelectorAll('.text-card').length >= 18"),
                 ("users", "document.querySelectorAll('.tbl tbody tr').length >= 3"),
                 ("orders", "document.querySelectorAll('.tbl tbody tr').length >= 5"),
@@ -1134,7 +1159,7 @@ async def run():
                 "🎓 آموزش اتصال", "🆘 پشتیبانی", "🎁 دعوت دوستان (بونوس)", "🛍 باز کردن فروشگاه (Mini App)",
                 "🎁 دریافت تست",
             ], api_state["rootLabels"]
-            assert api_state["totalItems"] == 18
+            assert api_state["totalItems"] == 19
             assert api_state["buyChildren"] == ["نامگذاری", "📊 حجمی ویژه", "پیشنهاد ویژه", "🧾 صفحه تأیید خرید"], api_state["buyChildren"]
             assert api_state["flowChildren"] == ["✅ تایید و پرداخت از کیف پول", "💳 شارژ کیف پول", "🏷 کد تخفیف", "🔙 انصراف"], api_state["flowChildren"]
             assert "راهنمای ویرایش‌شده از مرورگر" in api_state["helpText"]

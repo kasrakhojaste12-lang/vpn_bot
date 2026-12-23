@@ -12,6 +12,7 @@ from aiogram import Router, F, Bot
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message, InlineKeyboardButton, InlineKeyboardMarkup
 
+import custom_volume
 import database as db
 import discounts
 import menu_service
@@ -71,15 +72,31 @@ async def _sync_pending_quote(user_id: int, plan: dict, discount: dict | None,
         return
     if not pending or pending.get("plan_key") != str(plan.get("plan_key") or ""):
         return
+    is_custom = custom_volume.is_custom_plan(plan)
+    if is_custom:
+        try:
+            pending_volume = int(pending.get("custom_volume_gb") or 0)
+            plan_volume = int(plan.get("volume_gb") or 0)
+        except (TypeError, ValueError):
+            pending_volume, plan_volume = 0, -1
+        if pending_volume != plan_volume:
+            return
     price = int(discount["final_amount"]) if discount else int(plan.get("price") or 0)
     shortage = max(price - int(balance or 0), 0)
     try:
-        await db.update_pending_purchase(
-            int(user_id),
+        kwargs = dict(
             set_discount_code=True,
             discount_code=(discount.get("code") if discount else None),
             shortage_amount=shortage,
         )
+        if is_custom:
+            kwargs.update(
+                set_custom_fields=True,
+                custom_volume_gb=int(plan.get("volume_gb") or 0),
+                custom_price_per_gb=int(plan.get("price_per_gb") or 0),
+                custom_price=int(plan.get("price") or 0),
+            )
+        await db.update_pending_purchase(int(user_id), **kwargs)
     except Exception:
         pass
 
@@ -139,10 +156,14 @@ async def _show_shortage(bot: Bot, state: FSMContext, user_id: int, plan: dict,
     shortage = max(0, int(shortage or 0))
     if discount:
         await discounts.release_discount_dict(discount, user_id)
+    is_custom = custom_volume.is_custom_plan(plan)
     pending = await db.upsert_pending_purchase(
         int(user_id), str(plan["plan_key"]),
         discount_code=(discount.get("code") if discount else None),
         shortage_amount=shortage, checkout_token=token,
+        custom_volume_gb=(int(plan.get("volume_gb") or 0) if is_custom else None),
+        custom_price_per_gb=(int(plan.get("price_per_gb") or 0) if is_custom else None),
+        custom_price=(int(plan.get("price") or 0) if is_custom else None),
     )
     pending_id = int(pending["id"])
     text, markup = await menu_service.purchase_shortage_view(
@@ -272,7 +293,11 @@ async def cb_discount_remove(callback: CallbackQuery, callback_data: DiscountRem
 async def _process_discount_code_input(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
     plan = data.get("plan")
-    if not plan or await db.get_plan(plan["plan_key"]) != plan:
+    if custom_volume.is_custom_plan(plan):
+        current = await custom_volume.plan_is_current(plan)
+    else:
+        current = bool(plan) and await db.get_plan(plan["plan_key"]) == plan
+    if not plan or not current:
         await _clear_purchase_state(state, message.from_user.id)
         await message.answer("مشخصات پلن تغییر کرده است. لطفاً دوباره انتخاب کنید.")
         return
@@ -326,6 +351,8 @@ async def cb_confirm_purchase(callback: CallbackQuery, callback_data: ConfirmPur
                 bot, user_id, draft["renewal"]["tx_id"], callback.from_user.username, **kwargs,
             )
         else:
+            if custom_volume.is_custom_plan(plan):
+                kwargs["custom_volume_gb"] = int(plan.get("volume_gb") or 0)
             result = await services.buy_plan_detailed(
                 bot, user_id, plan["plan_key"], callback.from_user.username, discount=discount, **kwargs,
             )
@@ -412,13 +439,46 @@ async def cb_resume_purchase(callback: CallbackQuery, callback_data: ResumePurch
     if not pending:
         await callback.answer(str(await menu_service.text("pending_purchase_expired_text")), show_alert=True)
         return
-    plan = await db.get_plan(pending["plan_key"])
-    if not plan:
-        await db.clear_pending_purchase(uid)
-        await callback.answer(str(await menu_service.text("pending_plan_unavailable_text")), show_alert=True)
-        return
+    notice_text = None
+    if pending["plan_key"] == custom_volume.CUSTOM_PLAN_KEY:
+        volume = await custom_volume.pending_volume(pending)
+        settings = await custom_volume.get_settings()
+        if volume is None:
+            await db.clear_pending_purchase(uid)
+            await callback.answer(str(await menu_service.text("pending_plan_unavailable_text")), show_alert=True)
+            return
+        if not settings.get("enabled"):
+            await db.clear_pending_purchase(uid)
+            await callback.answer(await custom_volume.disabled_text(), show_alert=True)
+            return
+        plan = await custom_volume.plan_for_volume(volume, settings=settings)
+        if not plan:
+            await db.clear_pending_purchase(uid)
+            await callback.answer(str(await menu_service.text("pending_plan_unavailable_text")), show_alert=True)
+            return
+        try:
+            old_price = int(pending.get("custom_price") or 0)
+            old_ppg = int(pending.get("custom_price_per_gb") or 0)
+        except (TypeError, ValueError):
+            old_price, old_ppg = 0, 0
+        if old_price > 0 and (
+            old_price != int(plan["price"])
+            or (old_ppg > 0 and old_ppg != int(plan["price_per_gb"]))
+        ):
+            notice_text = await custom_volume.price_changed_text(plan, old_price=old_price)
+    else:
+        plan = await db.get_plan(pending["plan_key"])
+        if not plan:
+            await db.clear_pending_purchase(uid)
+            await callback.answer(str(await menu_service.text("pending_plan_unavailable_text")), show_alert=True)
+            return
 
     await _clear_purchase_state(state, uid)
+    if notice_text:
+        try:
+            await bot.send_message(uid, notice_text)
+        except Exception:
+            pass
     discount = None
     discount_error = None
     code = (pending.get("discount_code") or "").strip()
@@ -469,6 +529,8 @@ async def cb_renew_list(callback: CallbackQuery, state: FSMContext):
     builder = InlineKeyboardBuilder()
     for account, (tx_id, plan_key) in accounts.items():
         plan = plans.get(plan_key)
+        if plan is None and plan_key == custom_volume.CUSTOM_PLAN_KEY:
+            plan = await custom_volume.renewal_plan_for_tx(await db.get_transaction(tx_id))
         if plan:
             builder.button(text=f"♻️ {account} — {plan['title']} — {format_toman(plan['price'])}",
                            callback_data=MyServiceRenewCallback(tx_id=tx_id).pack())
@@ -492,7 +554,10 @@ async def _show_renewal(callback: CallbackQuery, state: FSMContext, tx_id: int, 
             or (require_service and not service) or (service and service["user_id"] != uid)):
         await callback.answer("سرویس یافت نشد.", show_alert=True)
         return
-    plan = await db.get_plan(tx["plan_key"])
+    if tx["plan_key"] == custom_volume.CUSTOM_PLAN_KEY:
+        plan = await custom_volume.renewal_plan_for_tx(tx)
+    else:
+        plan = await db.get_plan(tx["plan_key"])
     if not plan:
         await callback.answer("این پلن دیگر برای تمدید موجود نیست.", show_alert=True)
         return

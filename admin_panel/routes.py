@@ -33,6 +33,7 @@ from aiohttp import web
 import auto_approval
 import broadcast
 import config
+import custom_volume
 import database as db
 import discounts
 import instant_delivery
@@ -475,6 +476,7 @@ async def api_meta(request: web.Request) -> web.Response:
     meta["preview_btn_apply_discount"] = await menu_service.get_template("btn_apply_discount")
     meta["preview_btn_remove_discount"] = await menu_service.get_template("btn_remove_discount")
     meta["preview_shortage_text"] = await menu_service.get_template("purchase_shortage_text")
+    meta["custom_volume"] = await custom_volume.get_admin_payload()
     return web.json_response(meta)
 
 
@@ -589,6 +591,10 @@ async def _validate_menu_payload(data: dict, item_id: int | None = None,
             errors["response_text"] = f"برچسب حالت حذف کد حداکثر {MAX_LABEL_LEN} نویسه است."
     elif action_type == "wallet_topup":
         response_text = ""
+    elif action_type == "custom_volume":
+        response_text = ""
+        action_key = None
+        url = ""
 
     raw_parent = data.get("parent_id")
     parent_id: int | None
@@ -610,7 +616,7 @@ async def _validate_menu_payload(data: dict, item_id: int | None = None,
                 if not parent_item:
                     errors["parent_id"] = "منوی والد یافت نشد."
                 elif parent_item["action_type"] not in menu_service.PARENT_CAPABLE_TYPES:
-                    errors["parent_id"] = "فقط گزینه‌های «زیرمنو» یا «صفحه تأیید خرید» می‌توانند والد باشند."
+                    errors["parent_id"] = "فقط گزینه‌های «زیرمنو»، «صفحه تأیید خرید» یا «لیست پلن‌ها» می‌توانند والد باشند."
                 elif item_id is not None:
                     if parent_id == item_id:
                         errors["parent_id"] = "یک گزینه نمی‌تواند والد خودش باشد."
@@ -630,6 +636,13 @@ async def _validate_menu_payload(data: dict, item_id: int | None = None,
     elif action_type == "purchase_confirm" and parent_item is not None:
         if parent_item["action_type"] != "submenu":
             errors["parent_id"] = "گروه «صفحه تأیید خرید» باید در منوی اصلی یا یک زیرمنو قرار گیرد."
+
+    if parent_item is not None and parent_item["action_type"] == "plan_list" and action_type != "custom_volume":
+        errors["parent_id"] = "داخل دسته پلن‌ها فقط گزینه «حجم دلخواه» قابل تعریف است."
+    elif action_type == "custom_volume":
+        if (not parent_item or parent_item["action_type"] != "plan_list"
+                or str(parent_item.get("action_key") or "") != "volume"):
+            errors["parent_id"] = "گزینه «حجم دلخواه» فقط داخل لیست پلن‌های حجمی قابل تعریف است."
 
     new_row = _as_bool(data.get("new_row", True), default=True)
     is_active = _as_bool(data.get("is_active", True), default=True)
@@ -1280,7 +1293,11 @@ async def api_user_detail(request: web.Request) -> web.Response:
     for tx in txs:
         tx["amount_text"] = format_toman(tx["amount"]) if tx["type"] == "purchase" or tx["amount"] else "—"
         if tx.get("plan_snapshot"):
-            tx["plan_title"] = ((await db.get_order_plan(tx)) or {}).get("title")
+            plan_terms = (await db.get_order_plan(tx)) or {}
+            tx["plan_title"] = plan_terms.get("title")
+            for field in ("plan_type", "volume_gb", "price_per_gb"):
+                if tx.get(field) is None:
+                    tx[field] = plan_terms.get(field if field != "plan_type" else "type")
         tx.pop("plan_snapshot", None)
         tx["has_receipt"] = bool(tx.get("receipt_photo_id"))
         tx.pop("receipt_photo_id", None)
@@ -1333,6 +1350,10 @@ async def api_transactions_list(request: web.Request) -> web.Response:
         )
         row["auto_approved"] = (str(row.get("approval_mode") or "").lower() == "auto")
         row["instant_delivery"] = (str(row.get("approval_mode") or "").lower() == "instant")
+        row["is_custom_volume"] = (
+            row.get("plan_type") == custom_volume.PLAN_TYPE
+            or row.get("plan_key") == custom_volume.CUSTOM_PLAN_KEY
+        )
         row["history"] = history_map.get(int(row["id"]), [])
     return web.json_response({"transactions": rows, "total": total, "page": page, "per_page": per_page})
 
@@ -1450,6 +1471,8 @@ async def api_plan_create(request: web.Request) -> web.Response:
     key = data.get("plan_key")
     if not isinstance(key, str) or not PLAN_KEY_RE.match(key):
         errors["plan_key"] = "کلید پلن باید ۱ تا ۳۲ نویسه شامل حروف انگلیسی، عدد، _ یا - باشد."
+    elif key == custom_volume.CUSTOM_PLAN_KEY:
+        errors["plan_key"] = "این کلید برای گزینه «حجم دلخواه» رزرو شده است."
     cleaned = _validate_plan_payload(data)
     if errors:
         raise ApiError("اطلاعات پلن نامعتبر است.", 400, errors)
@@ -1488,6 +1511,52 @@ async def api_plan_delete(request: web.Request) -> web.Response:
         raise ApiError("پلن یافت نشد.", 404)
     logger.info("پلن حذف شد: %s", key)
     return web.json_response({"ok": True})
+
+
+# ===================== تنظیمات حجم دلخواه =====================
+
+async def api_custom_volume_get(request: web.Request) -> web.Response:
+    return web.json_response(await custom_volume.get_admin_payload())
+
+
+async def api_custom_volume_update(request: web.Request) -> web.Response:
+    data = await read_json(request)
+    errors: dict[str, str] = {}
+    updates: dict = {}
+    if "enabled" in data:
+        try:
+            updates["enabled"] = _coerce_bool_value(data["enabled"])
+        except ValueError:
+            errors["enabled"] = "مقدار روشن/خاموش نامعتبر است."
+    ranges = {
+        "min_gb": (custom_volume.MIN_GB_LIMIT, custom_volume.MAX_GB_LIMIT),
+        "max_gb": (custom_volume.MIN_GB_LIMIT, custom_volume.MAX_GB_LIMIT),
+        "price_per_gb": (1, custom_volume.PRICE_PER_GB_LIMIT),
+        "duration_days": (1, custom_volume.DURATION_DAYS_LIMIT),
+    }
+    labels = {
+        "min_gb": "حداقل حجم",
+        "max_gb": "حداکثر حجم",
+        "price_per_gb": "قیمت هر گیگابایت",
+        "duration_days": "مدت اعتبار",
+    }
+    for field, (lo, hi) in ranges.items():
+        if field in data:
+            try:
+                updates[field] = _coerce_int_value(data[field], lo, hi)
+            except ValueError:
+                errors[field] = f"{labels[field]} باید عدد صحیح بین {lo} و {hi} باشد."
+    if not errors:
+        current = await custom_volume.get_settings()
+        effective = {**current, **updates}
+        if int(effective["min_gb"]) > int(effective["max_gb"]):
+            errors["min_gb"] = "حداقل حجم نمی‌تواند بیشتر از حداکثر حجم باشد."
+    if errors:
+        raise ApiError("تنظیمات حجم دلخواه نامعتبر است.", 400, errors)
+    await custom_volume.save_settings(updates)
+    logger.info("تنظیمات حجم دلخواه از پنل وب به‌روزرسانی شد: %s", ", ".join(sorted(updates.keys())))
+    payload = await custom_volume.get_admin_payload()
+    return web.json_response({"ok": True, **payload})
 
 
 # ===================== پنل PasarGuard =====================
@@ -2005,7 +2074,7 @@ async def _validate_discount_payload(data: dict, existing: dict | None = None) -
             if not PLAN_KEY_RE.match(key):
                 errors["allowed_plans"] = "کلید پلن در محدودیت کد تخفیف نامعتبر است."
                 break
-            if not await db.get_plan(key):
+            if key != custom_volume.CUSTOM_PLAN_KEY and not await db.get_plan(key):
                 errors["allowed_plans"] = f"پلن «{key}» یافت نشد."
                 break
             allowed_plans.append(key)
@@ -2370,6 +2439,8 @@ def register_admin_routes(app: web.Application) -> None:
     router.add_post("/admin/api/plans", api_plan_create)
     router.add_put("/admin/api/plans/{key}", api_plan_update)
     router.add_delete("/admin/api/plans/{key}", api_plan_delete)
+    router.add_get("/admin/api/custom-volume", api_custom_volume_get)
+    router.add_put("/admin/api/custom-volume", api_custom_volume_update)
 
     # Discount codes
     router.add_get("/admin/api/discounts", api_discounts_list)

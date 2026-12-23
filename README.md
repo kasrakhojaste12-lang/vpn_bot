@@ -33,6 +33,7 @@ to generate the QR code image sent to customers with their subscription link.
   | `text` — نمایش متن پاسخ | Shows `response_text` (supports HTML + placeholders) + Back button |
   | `submenu` — باز کردن زیرمنو | Shows the option's children as buttons + automatic Back button; optional header text |
   | `plan_list` — لیست پلن‌های یک دسته | Shows plan buttons **generated live from the `plans` table** for a category (`unlimited`, `volume`, or `special` = all plans); header text may use `{category_title}` |
+  | `custom_volume` — حجم دلخواه | Only allowed under the `volume` plan list; when enabled it renders one extra button («📏 حجم دلخواه» by default) after the regular plans and starts the custom-GB prompt. Label, color, row, order and active state come from this menu item |
   | `builtin` — اکشن داخلی ربات | Runs a fixed bot flow (`menu_my_services`, `menu_renew`, `start_charge`); label/color/position are editable, logic is preserved |
   | `goto` — پرش به منوی دیگر | Shows another menu (submenu/text/plan list) or the main menu (`0`) — used for e.g. the «انصراف» button |
   | `url` / `webapp` | Opens an external link / Telegram Mini App |
@@ -512,6 +513,43 @@ to generate the QR code image sent to customers with their subscription link.
 - **Delivered orders / reports**: discount code and discount amount stay stored on the
   order even if the code is later edited or deleted; deleting a code removes its redemption
   history (orders keep their stored discount fields).
+
+### Custom volume («حجم دلخواه»)
+- The volume plan list can include an extra dynamic option (`action_type=custom_volume`,
+  seeded as «📏 حجم دلخواه» and editable in the menu tab: label, color, `new_row`, order,
+  enable/disable). Pressing it sends the editable prompt (`custom_volume_prompt_text`,
+  default includes `{min}` / `{max}`) with an editable cancel button; `/cancel`, any other
+  command or navigating to another menu clears the waiting state.
+- Input is validated server-side: Persian/Arabic and English digits are normalized, spaces
+  are trimmed, only whole positive numbers are accepted (decimals, negatives, zero, text
+  and emoji are rejected), and the configured min/max range is enforced. Invalid input
+  replies with the editable error text (`custom_volume_invalid_text` /
+  `custom_volume_out_of_range_text`) and keeps waiting for a valid number.
+- Price is always computed on the server as `volume × price_per_gb` (default **3500
+  تومان/GB**). The standard confirmation screen is shown with the editable title format
+  (`custom_volume_title_format`, default «📊 سرویس حجمی | {volume} گیگابایت | {duration}»;
+  `{duration}` renders 30 days as «1 ماهه»), discount codes (custom volume is a selectable
+  plan type in the discount settings) and the normal enough-balance / shortage flows.
+- Insufficient balance stores the chosen volume, price-per-GB and calculated price on the
+  pending purchase. After top-up approval, «🛒 ادامه فرآیند خرید» recalculates from the
+  **current** price per GB/duration; if the price changed meanwhile the editable
+  `custom_volume_price_changed_text` is sent and the new final price is shown before
+  confirmation. Checkout revalidates volume/settings/price atomically, so callback data or
+  client-supplied prices cannot manipulate the amount.
+- Orders store immutable snapshots plus explicit `plan_type`, `volume_gb` and
+  `price_per_gb` columns (admin orders table shows volume and unit price); later settings
+  changes do not rewrite old orders/reports. Provisioning maps the volume to
+  `volume_gb × 1024³` bytes and uses the configured duration (default 30 days).
+- Renewal follows the normal extension rules for the stored volume using the current
+  per-GB price and duration, including from the bot renewal list and Mini App renewal API
+  (`/api/quote` + `/api/renew`). The Mini App service list marks custom orders renewable
+  when the feature is enabled.
+- Admin panel **پلن‌ها** tab has a «حجم دلخواه» card: enable/disable (default ON), min GB
+  (10), max GB (500), price per GB (3500), duration days (30), validation, save (applies
+  immediately without restart) and a live preview of the prompt and confirmation screen.
+  All custom-volume texts are editable in the «متن‌ها» tab.
+- **Limitation:** the Mini App does not expose a custom-volume *purchase* screen yet; it
+  supports renewing existing custom-volume services at the current price.
 
 ### Plan expiry (validity duration)
 - Plans have a **duration in days** field (`duration_days`; empty/0 = no expiry) in the
@@ -1286,7 +1324,7 @@ Covers:
   upgrades to confirm/wallet_topup/discount_code/goto preserving custom labels/colors/text
   and removing only the old sentence; `discount_code`/`wallet_topup` validation, admin text
   keys/variables, custom labels/colors, reorder and disable reflected in the real bot.
-- **Runtime test count: 252 tests (`python -m unittest discover -s tests -t .`), all passing.**
+- **Runtime test count: 264 tests (`python -m unittest discover -s tests -t .`), all passing.**
   The mandatory-membership tests cover default-off behavior, single-message combined
   `/start` welcome + join buttons (no main menu for non-members), blocking all
   commands/menu callbacks/purchases before verification, the not-joined/success/verified

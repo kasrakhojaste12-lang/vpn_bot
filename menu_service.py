@@ -31,6 +31,7 @@ import re
 from datetime import datetime
 
 import config
+import custom_volume
 import database as db
 from callback_data import (
     ConfirmPurchaseCallback,
@@ -145,6 +146,14 @@ ACTION_TYPES: dict[str, dict] = {
         "allowed_parent_types": ["purchase_confirm"],
         "hint": "فقط وقتی موجودی کیف پول برای پرداخت کافی نیست، جای دکمه «تأیید و پرداخت» را می‌گیرد و جریان شارژ کیف پول را با حفظ خرید معلق شروع می‌کند. متن، رنگ، ترتیب و فعال/غیرفعال بودن آن قابل تغییر است.",
     },
+    "custom_volume": {
+        "label": "حجم دلخواه (فقط داخل لیست پلن‌های حجمی)",
+        "creatable": True,
+        "needs_response": False,
+        "needs_url": False,
+        "allowed_parent_types": ["plan_list"],
+        "hint": "گزینه «حجم دلخواه» در لیست پلن‌های حجمی نمایش داده می‌شود و با کلیک روی آن کاربر حجم را وارد می‌کند. متن دکمه، رنگ، ترتیب و فعال/غیرفعال بودن آن قابل تغییر است؛ حداقل/حداکثر حجم، قیمت هر گیگابایت و مدت اعتبار از بخش «حجم دلخواه» در تب پلن‌ها تنظیم می‌شوند.",
+    },
     "purchase_confirm": {
         "label": "صفحه تأیید خرید (گروه سیستمی دکمه‌ها)",
         "creatable": False,
@@ -156,8 +165,8 @@ ACTION_TYPES: dict[str, dict] = {
 
 # فقط یک گروه «صفحه تأیید خرید» در کل منو مجاز است و قابل حذف نیست
 SYSTEM_CONTAINER_TYPES = ("purchase_confirm",)
-# گزینه‌هایی که می‌توانند فرزند داشته باشند
-PARENT_CAPABLE_TYPES = ("submenu", "purchase_confirm")
+# گزینه‌هایی که می‌توانند فرزند داشته باشند (plan_list فقط برای گزینه حجم دلخواه)
+PARENT_CAPABLE_TYPES = ("submenu", "purchase_confirm", "plan_list")
 # مقصدهای مجاز برای اکشن goto
 GOTO_TARGET_TYPES = ("submenu", "text", "plan_list")
 
@@ -255,7 +264,7 @@ def build_button(item: dict, quote_token: str | None = None, flow_context: dict 
         if action_key not in BUILTIN_ACTIONS:
             return None
         kwargs["callback_data"] = action_key
-    elif action_type in ("text", "submenu", "plan_list"):
+    elif action_type in ("text", "submenu", "plan_list", "custom_volume"):
         kwargs["callback_data"] = DynamicMenuCallback(id=int(item["id"])).pack()
     elif action_type == "goto":
         target = _goto_target(item)
@@ -577,6 +586,21 @@ async def plan_list_view(item: dict, extra: dict | None = None) -> tuple[str, ob
                         callback_data=PlanCallback(key=str(plan["plan_key"])).pack(),
                     )
                 ])
+        # گزینه داینامیک «حجم دلخواه» (برچسب/رنگ/ترتیب از menu_items) فقط در دسته حجمی
+        if category == "volume":
+            settings = await custom_volume.get_settings()
+            if settings.get("enabled"):
+                children = await db.get_menu_children(int(item["id"]), only_active=True)
+                for child in children:
+                    if child.get("action_type") != "custom_volume":
+                        continue
+                    button = build_button(child)
+                    if button is None:
+                        continue
+                    if int(child.get("new_row", 1)) == 0 and rows:
+                        rows[-1].append(button)
+                    else:
+                        rows.append([button])
     back_label = await get_template("btn_back")
     target = await effective_back_target(item.get("parent_id"))
     rows.append(_back_row(target, back_label))

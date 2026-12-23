@@ -19,6 +19,7 @@ from aiogram import Bot
 from aiohttp import web
 
 import config
+import custom_volume
 import database as db
 import discounts
 import instant_delivery
@@ -167,6 +168,14 @@ async def api_plans(request: web.Request):
 async def api_services(request: web.Request):
     uid = request["tg_id"]
     catalog = await db.get_all_plans()
+    custom_settings = await custom_volume.get_settings()
+    custom_enabled = bool(custom_settings.get("enabled"))
+
+    def is_renewable(plan_key) -> bool:
+        if plan_key in catalog:
+            return True
+        return plan_key == custom_volume.CUSTOM_PLAN_KEY and custom_enabled
+
     items = []
     seen = set()
     for row in await db.list_provisioned_services(uid):
@@ -177,7 +186,7 @@ async def api_services(request: web.Request):
         items.append({
             "id": row["transaction_id"], "kind": "paid", "username": username,
             "title": row["plan_title"] or row["plan_key"], "expires": row["expire_at"],
-            "renewable": row["plan_key"] in catalog,
+            "renewable": is_renewable(row["plan_key"]),
         })
     trial = await db.get_trial(uid)
     if trial and trial["status"] == "active" and trial["delivered"]:
@@ -220,7 +229,8 @@ async def api_services(request: web.Request):
             plan = await db.get_order_plan(tx) or {}
             items.append({
                 "id": tx["id"], "kind": "manual", "title": plan.get("title") or tx["plan_key"],
-                "status": "delivered", "status_text": "تحویل دستی", "renewable": tx["plan_key"] in catalog,
+                "status": "delivered", "status_text": "تحویل دستی",
+                "renewable": is_renewable(tx["plan_key"]),
             })
     return web.json_response({"services": items})
 
@@ -268,6 +278,11 @@ async def _checkout_plan(uid: int, body: dict, renew: bool) -> dict:
                 or tx["status"] not in ("provisioned", "delivered")):
             raise services.ServiceError("سرویس یافت نشد.")
         key = tx["plan_key"]
+        if key == custom_volume.CUSTOM_PLAN_KEY:
+            plan = await custom_volume.renewal_plan_for_tx(tx)
+            if not plan:
+                raise services.ServiceError("پلن یافت نشد.")
+            return plan
     plan = await db.get_plan(key) if isinstance(key, str) else None
     if not plan:
         raise services.ServiceError("پلن یافت نشد.")

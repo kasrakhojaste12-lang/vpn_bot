@@ -447,6 +447,14 @@ async def init_db():
         )
         await _ensure_column(db, "transactions", "refund_reason", "TEXT")
         await _ensure_column(db, "transactions", "refunded_by", "TEXT")
+        # Order terms for custom-volume orders (also kept immutably in plan_snapshot)
+        await _ensure_column(db, "transactions", "plan_type", "TEXT")
+        await _ensure_column(db, "transactions", "volume_gb", "INTEGER")
+        await _ensure_column(db, "transactions", "price_per_gb", "INTEGER")
+        # Chosen custom volume / quoted price for pending purchases after insufficient balance
+        await _ensure_column(db, "pending_purchases", "custom_volume_gb", "INTEGER")
+        await _ensure_column(db, "pending_purchases", "custom_price_per_gb", "INTEGER")
+        await _ensure_column(db, "pending_purchases", "custom_price", "INTEGER")
         # ارتقای جدول اعلان سرویس: پرچم اعلان «پایان سرویس» (paid + trial)
         # اگر ردیف‌های قبلی اعلان انقضا/پایان حجم گرفته‌اند، ended_sent=1 تا پیام تکراری نیاید.
         await _migrate_service_notification_ended(db)
@@ -513,6 +521,7 @@ async def init_db():
         # برچسب‌گذاری گزینه‌های منوی پیش‌فرضی که دستور مستقیم دارند (مثل /support)
         await _migrate_command_menu_keys(db)
         await _migrate_flow_buttons(db)
+        await _migrate_custom_volume_menu(db)
         if "trials" not in existing_tables:
             await _migrate_trial_menu_item(db)
         await db.commit()
@@ -846,6 +855,53 @@ async def _migrate_flow_buttons(conn) -> None:
         )
     finally:
         conn.row_factory = previous_row_factory
+
+
+async def _migrate_custom_volume_menu(conn) -> None:
+    """افزودن یک‌باره گزینه داینامیک «حجم دلخواه» داخل لیست پلن‌های حجمی (idempotent).
+
+    اگر مدیر بعداً آن را حذف/غیرفعال کند دیگر دوباره ساخته نمی‌شود؛ نشانگر
+    migration_custom_volume_v1 فقط پس از بررسی/درج موفق ثبت می‌شود.
+    """
+    cursor = await conn.execute(
+        "SELECT value FROM app_settings WHERE key = 'migration_custom_volume_v1'"
+    )
+    row = await cursor.fetchone()
+    if row and str(row[0]) == "1":
+        return
+    cursor = await conn.execute(
+        """SELECT id FROM menu_items
+           WHERE action_type = 'plan_list' AND action_key = 'volume'
+           ORDER BY id LIMIT 1"""
+    )
+    volume_item = await cursor.fetchone()
+    if not volume_item:
+        # هنوز دسته حجمی ساخته نشده؛ در استارت بعدی دوباره بررسی می‌شود.
+        return
+    volume_id = int(volume_item[0])
+    cursor = await conn.execute(
+        "SELECT id FROM menu_items WHERE action_type = 'custom_volume' LIMIT 1"
+    )
+    existing = await cursor.fetchone()
+    if not existing:
+        cursor = await conn.execute(
+            "SELECT COALESCE(MAX(sort_order), -1) FROM menu_items WHERE parent_id = ?",
+            (volume_id,),
+        )
+        next_order = int((await cursor.fetchone())[0]) + 1
+        await conn.execute(
+            """INSERT INTO menu_items
+               (parent_id, label, color, action_type, response_text, action_key, url,
+                new_row, sort_order, is_active)
+               VALUES (?, ?, 'default', 'custom_volume', '', NULL, '', 1, ?, 1)""",
+            (volume_id, "📏 حجم دلخواه", next_order),
+        )
+    await conn.execute(
+        """INSERT INTO app_settings (key, value, updated_at)
+           VALUES ('migration_custom_volume_v1', '1', CURRENT_TIMESTAMP)
+           ON CONFLICT(key) DO UPDATE SET
+               value = excluded.value, updated_at = CURRENT_TIMESTAMP"""
+    )
 
 
 async def _migrate_command_menu_keys(conn) -> None:
@@ -1226,6 +1282,9 @@ async def upsert_pending_purchase(user_id: int, plan_key: str, *,
                                   discount_code: str | None = None,
                                   shortage_amount: int = 0,
                                   checkout_token: str | None = None,
+                                  custom_volume_gb: int | None = None,
+                                  custom_price_per_gb: int | None = None,
+                                  custom_price: int | None = None,
                                   now_ts: int | None = None,
                                   ttl_seconds: int | None = None) -> dict:
     """ثبت/به‌روزرسانی خرید معلق یک کاربر (یک ردیف فعال برای هر کاربر)."""
@@ -1253,16 +1312,21 @@ async def upsert_pending_purchase(user_id: int, plan_key: str, *,
                 await db.execute(
                     """UPDATE pending_purchases
                        SET plan_key = ?, discount_code = ?, shortage_amount = ?,
-                           checkout_token = ?, expires_at = ?, updated_at = CURRENT_TIMESTAMP
+                           checkout_token = ?, expires_at = ?,
+                           custom_volume_gb = ?, custom_price_per_gb = ?, custom_price = ?,
+                           updated_at = CURRENT_TIMESTAMP
                        WHERE id = ?""",
-                    (str(plan_key), code, shortage, token, expires_at, pending_id),
+                    (str(plan_key), code, shortage, token, expires_at,
+                     custom_volume_gb, custom_price_per_gb, custom_price, pending_id),
                 )
             else:
                 cursor = await db.execute(
                     """INSERT INTO pending_purchases
-                       (user_id, plan_key, discount_code, shortage_amount, checkout_token, expires_at)
-                       VALUES (?, ?, ?, ?, ?, ?)""",
-                    (int(user_id), str(plan_key), code, shortage, token, expires_at),
+                       (user_id, plan_key, discount_code, shortage_amount, checkout_token, expires_at,
+                        custom_volume_gb, custom_price_per_gb, custom_price)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (int(user_id), str(plan_key), code, shortage, token, expires_at,
+                     custom_volume_gb, custom_price_per_gb, custom_price),
                 )
                 pending_id = int(cursor.lastrowid)
             await db.commit()
@@ -1324,6 +1388,10 @@ async def update_pending_purchase(user_id: int, *,
                                   shortage_amount: int | None = None,
                                   checkout_token: str | None = None,
                                   set_checkout_token: bool = False,
+                                  custom_volume_gb: int | None = None,
+                                  custom_price_per_gb: int | None = None,
+                                  custom_price: int | None = None,
+                                  set_custom_fields: bool = False,
                                   refresh_expiry: bool = False,
                                   now_ts: int | None = None,
                                   ttl_seconds: int | None = None) -> dict | None:
@@ -1344,6 +1412,13 @@ async def update_pending_purchase(user_id: int, *,
         token = str(checkout_token).strip() if checkout_token else None
         fields.append("checkout_token = ?")
         params.append(token or None)
+    if set_custom_fields:
+        fields.append("custom_volume_gb = ?")
+        params.append(custom_volume_gb)
+        fields.append("custom_price_per_gb = ?")
+        params.append(custom_price_per_gb)
+        fields.append("custom_price = ?")
+        params.append(custom_price)
     if refresh_expiry:
         now = int(now_ts if now_ts is not None else time.time())
         fields.append("expires_at = ?")
@@ -1867,6 +1942,9 @@ async def list_transactions(tx_type: str | None, status: str | None,
                        t.refund_amount, t.refund_reason, t.refunded_by, t.reject_reason,
                        u.username, u.first_name,
                        COALESCE(json_extract(t.plan_snapshot, '$.title'), p.title) AS plan_title,
+                       COALESCE(t.plan_type, json_extract(t.plan_snapshot, '$.type')) AS plan_type,
+                       COALESCE(t.volume_gb, json_extract(t.plan_snapshot, '$.volume_gb')) AS volume_gb,
+                       COALESCE(t.price_per_gb, json_extract(t.plan_snapshot, '$.price_per_gb')) AS price_per_gb,
                        ps.status AS provisioning_status,
                        ps.panel_username AS panel_username,
                        ps.action AS provisioning_action, ps.applied AS provisioning_applied,
@@ -2717,8 +2795,84 @@ async def manual_adjust_wallet(user_id: int, delta: int,
             raise
 
 
+def _snapshot_order_columns(snapshot_json: str | None) -> tuple[str | None, int | None, int | None]:
+    """(plan_type, volume_gb, price_per_gb) از اسنپ‌شات سفارش برای ستون‌های گزارش‌گیری."""
+    try:
+        plan = json.loads(snapshot_json) if snapshot_json else None
+    except (TypeError, ValueError):
+        plan = None
+    if not isinstance(plan, dict):
+        return None, None, None
+    plan_type = plan.get("type")
+    volume = plan.get("volume_gb")
+    ppg = plan.get("price_per_gb")
+    try:
+        volume = int(volume) if volume is not None else None
+    except (TypeError, ValueError):
+        volume = None
+    try:
+        ppg = int(ppg) if ppg is not None else None
+    except (TypeError, ValueError):
+        ppg = None
+    return (str(plan_type) if plan_type is not None else None, volume, ppg)
+
+
+async def _custom_volume_checkout_snapshot(conn, volume_gb: int) -> str | None:
+    """ساخت اسنپ‌شات پلن حجم دلخواه از تنظیمات فعلی، در همان تراکنش/قفل نوشتن DB."""
+    import custom_volume
+
+    cursor = await conn.execute(
+        "SELECT key, value FROM app_settings WHERE key IN (?, ?, ?, ?, ?)",
+        (
+            custom_volume.SETTING_ENABLED,
+            custom_volume.SETTING_MIN_GB,
+            custom_volume.SETTING_MAX_GB,
+            custom_volume.SETTING_PRICE_PER_GB,
+            custom_volume.SETTING_DURATION_DAYS,
+        ),
+    )
+    raw = {row[0]: row[1] for row in await cursor.fetchall()}
+    settings = custom_volume.settings_from_raw(raw)
+    if not settings.get("enabled"):
+        return None
+    try:
+        volume = int(volume_gb)
+    except (TypeError, ValueError):
+        return None
+    if volume < int(settings["min_gb"]) or volume > int(settings["max_gb"]):
+        return None
+    cursor = await conn.execute(
+        "SELECT value FROM bot_texts WHERE key = ?", (custom_volume.TEXT_TITLE_FORMAT,)
+    )
+    row = await cursor.fetchone()
+    title_template = ""
+    if row and row[0] is not None:
+        title_template = str(row[0])
+    if not title_template.strip():
+        from defaults import get_default_texts
+
+        title_template = get_default_texts()[custom_volume.TEXT_TITLE_FORMAT][0]
+    plan = custom_volume.plan_from_settings(volume, settings, title_template)
+    return json.dumps(plan, ensure_ascii=False)
+
+
 async def _checkout_plan(conn, plan_key: str, price: int, expected_plan: dict | None) -> str | None:
     # Must run under the same write lock as the order and hold.
+    import custom_volume
+
+    if str(plan_key) == custom_volume.CUSTOM_PLAN_KEY:
+        volume = expected_plan.get("volume_gb") if isinstance(expected_plan, dict) else None
+        if type(volume) is not int or volume <= 0:
+            return None
+        snapshot = await _custom_volume_checkout_snapshot(conn, volume)
+        if not snapshot:
+            return None
+        current = json.loads(snapshot)
+        if int(current.get("price") or 0) != int(price):
+            return None
+        if expected_plan is not None and current != expected_plan:
+            return None
+        return snapshot
     cursor = await conn.execute(
         f"SELECT {_PLAN_JSON} FROM plans WHERE plan_key = ? AND price = ?", (plan_key, price)
     )
@@ -2791,14 +2945,17 @@ async def create_purchase_order_with_hold(user_id: int, plan_key: str, amount: i
                     "ok": False, "error": "insufficient_balance",
                     "balance": int(balance), "held": int(held), "available": available,
                 }
+            plan_type, volume_gb, price_per_gb = _snapshot_order_columns(snapshot)
             cursor = await db.execute(
                 """INSERT INTO transactions
                    (user_id, amount, type, status, plan_key, original_amount,
                     discount_code, discount_amount, payment_state, payment_method,
-                    idempotency_key, plan_snapshot, renewal_username, renewal_source_id)
-                   VALUES (?, ?, 'purchase', 'awaiting_delivery', ?, ?, ?, ?, 'held', 'wallet', ?, ?, ?, ?)""",
+                    idempotency_key, plan_snapshot, renewal_username, renewal_source_id,
+                    plan_type, volume_gb, price_per_gb)
+                   VALUES (?, ?, 'purchase', 'awaiting_delivery', ?, ?, ?, ?, 'held', 'wallet', ?, ?, ?, ?, ?, ?, ?)""",
                 (int(user_id), amount, plan_key, original, discount_code, int(discount_amount or 0),
-                 idem_key, snapshot, renewal_username, renewal_source_id),
+                 idem_key, snapshot, renewal_username, renewal_source_id,
+                 plan_type, volume_gb, price_per_gb),
             )
             tx_id = cursor.lastrowid
             cursor = await db.execute(
@@ -3986,14 +4143,15 @@ async def complete_discounted_purchase(user_id: int, plan_key: str,
                     "available": available,
                 }
 
+            plan_type, volume_gb, price_per_gb = _snapshot_order_columns(snapshot)
             cursor = await db.execute(
                 """INSERT INTO transactions
                    (user_id, amount, type, status, plan_key,
                     original_amount, discount_code, discount_amount, payment_state, payment_method,
-                    idempotency_key, plan_snapshot)
-                   VALUES (?, ?, 'purchase', 'awaiting_delivery', ?, ?, ?, ?, 'held', 'wallet', ?, ?)""",
+                    idempotency_key, plan_snapshot, plan_type, volume_gb, price_per_gb)
+                   VALUES (?, ?, 'purchase', 'awaiting_delivery', ?, ?, ?, ?, 'held', 'wallet', ?, ?, ?, ?, ?)""",
                 (user_id, final_amount, plan_key, original, code["code"],
-                 discount_amount, idem_key, snapshot),
+                 discount_amount, idem_key, snapshot, plan_type, volume_gb, price_per_gb),
             )
             tx_id = cursor.lastrowid
             cursor = await db.execute(

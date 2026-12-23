@@ -146,7 +146,8 @@ async def _release_purchase_draft(callback: CallbackQuery, state: FSMContext | N
     except Exception:
         return
     if (current in (PurchaseStates.confirm.state, PurchaseStates.waiting_discount_code.state,
-                    PurchaseStates.renew.state, WalletStates.waiting_receipt.state)
+                    PurchaseStates.renew.state, PurchaseStates.custom_volume.state,
+                    WalletStates.waiting_receipt.state)
             or (isinstance(data, dict) and data.get("discount"))):
         await discounts.release_from_state(state, callback.from_user.id)
         try:
@@ -164,6 +165,10 @@ async def cb_dynamic_menu(callback: CallbackQuery, callback_data: DynamicMenuCal
         return
 
     await _release_purchase_draft(callback, state)
+    if item.get("action_type") == "custom_volume":
+        from handlers.custom_volume_handlers import start_custom_volume_prompt
+        await start_custom_volume_prompt(callback, state, item)
+        return
     first_name = callback.from_user.first_name if callback.from_user else ""
     view = await render_dynamic_item(item, first_name, callback.from_user.id, bot)
     if view is None:

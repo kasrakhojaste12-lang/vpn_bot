@@ -13,6 +13,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+import custom_volume
 import database as db
 import menu_service
 from config import ADMIN_IDS, format_toman
@@ -51,8 +52,11 @@ async def _begin_charge_flow(callback: CallbackQuery, state: FSMContext,
     if pending is None and uid is not None:
         pending = await db.get_pending_purchase(int(uid))
     if pending:
-        plan = await db.get_plan(pending["plan_key"])
-        plan_title = html.escape(str((plan or {}).get("title") or pending["plan_key"]))
+        if pending["plan_key"] == custom_volume.CUSTOM_PLAN_KEY:
+            plan_title = html.escape(await custom_volume.pending_title(pending))
+        else:
+            plan = await db.get_plan(pending["plan_key"])
+            plan_title = html.escape(str((plan or {}).get("title") or pending["plan_key"]))
         suggestion = await menu_service.text(
             "charge_pending_suggestion_text",
             suggested_amount=format_toman(int(pending.get("shortage_amount") or 0)),
