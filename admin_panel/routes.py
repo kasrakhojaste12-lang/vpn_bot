@@ -473,6 +473,8 @@ async def api_meta(request: web.Request) -> web.Response:
     meta["preview_btn_back"] = await menu_service.get_template("btn_back")
     meta["preview_btn_back_main"] = await menu_service.get_template("btn_back_main")
     meta["preview_btn_apply_discount"] = await menu_service.get_template("btn_apply_discount")
+    meta["preview_btn_remove_discount"] = await menu_service.get_template("btn_remove_discount")
+    meta["preview_shortage_text"] = await menu_service.get_template("purchase_shortage_text")
     return web.json_response(meta)
 
 
@@ -581,9 +583,12 @@ async def _validate_menu_payload(data: dict, item_id: int | None = None,
         response_text = ""
     elif action_type == "confirm_purchase":
         response_text = ""
-    elif action_type == "purchase_confirm":
-        # متن این گروه، متن خلاصه پلن در صفحه تأیید خرید است (اختیاری؛ پیش‌فرض جایگزین می‌شود)
-        pass
+    elif action_type == "discount_code":
+        # متن پاسخ = برچسب جایگزین وقتی کد تخفیف اعمال شده (حذف کد)
+        if len(response_text) > MAX_LABEL_LEN:
+            errors["response_text"] = f"برچسب حالت حذف کد حداکثر {MAX_LABEL_LEN} نویسه است."
+    elif action_type == "wallet_topup":
+        response_text = ""
 
     raw_parent = data.get("parent_id")
     parent_id: int | None
@@ -614,9 +619,14 @@ async def _validate_menu_payload(data: dict, item_id: int | None = None,
                         if parent_id in descendants:
                             errors["parent_id"] = "نمی‌توان زیرمنوی خودِ گزینه را والد آن قرار داد."
 
-    if action_type == "confirm_purchase":
+    if action_type in ("confirm_purchase", "discount_code", "wallet_topup"):
         if not parent_item or parent_item["action_type"] != "purchase_confirm":
-            errors["parent_id"] = "دکمه «تأیید خرید» فقط داخل «صفحه تأیید خرید» قابل تعریف است."
+            messages = {
+                "confirm_purchase": "دکمه «تأیید خرید» فقط داخل «صفحه تأیید خرید» قابل تعریف است.",
+                "discount_code": "دکمه «کد تخفیف» فقط داخل «صفحه تأیید خرید» قابل تعریف است.",
+                "wallet_topup": "دکمه «شارژ کیف پول (کمبود موجودی)» فقط داخل «صفحه تأیید خرید» قابل تعریف است.",
+            }
+            errors["parent_id"] = messages[action_type]
     elif action_type == "purchase_confirm" and parent_item is not None:
         if parent_item["action_type"] != "submenu":
             errors["parent_id"] = "گروه «صفحه تأیید خرید» باید در منوی اصلی یا یک زیرمنو قرار گیرد."

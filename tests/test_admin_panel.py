@@ -391,7 +391,7 @@ class ApiMenuTests(BasePanelTest):
 
     async def test_default_menu_migrated(self):
         items = await self.get_items()
-        self.assertEqual(len(items), 16)
+        self.assertEqual(len(items), 18)
         root = sorted([i for i in items if i["parent_id"] is None], key=lambda i: (i["sort_order"], i["id"]))
         self.assertEqual([i["label"] for i in root], [
             "🛒 خرید سرویس", "📦 سرویس‌های من", "♻️ تمدید سرویس", "💰 کیف پول + شارژ",
@@ -417,9 +417,12 @@ class ApiMenuTests(BasePanelTest):
         self.assertEqual([i["action_key"] for i in buy_children[:3]], ["unlimited", "volume", "special"])
         flow = buy_children[3]
         flow_children = sorted([i for i in items if i["parent_id"] == flow["id"]], key=lambda i: i["sort_order"])
-        self.assertEqual([i["action_type"] for i in flow_children], ["confirm_purchase", "goto"])
-        self.assertEqual(flow_children[0]["label"], "✅ تایید و پرداخت از کیف پول")
-        self.assertEqual(flow_children[1]["action_key"], str(buy["id"]))
+        self.assertEqual([i["action_type"] for i in flow_children],
+                         ["confirm_purchase", "wallet_topup", "discount_code", "goto"])
+        self.assertEqual([i["label"] for i in flow_children],
+                         ["✅ تایید و پرداخت از کیف پول", "💳 شارژ کیف پول", "🏷 کد تخفیف", "🔙 انصراف"])
+        self.assertEqual(flow_children[2]["response_text"], "❌ حذف کد تخفیف")
+        self.assertEqual(flow_children[3]["action_key"], str(buy["id"]))
         self.assertTrue(all(i["parent_id"] is None for i in items if i["id"] in [r["id"] for r in root]))
         # والدهای دارای فرزند فقط از نوع‌های parent_capable هستند
         child_parents = {i["parent_id"] for i in items if i["parent_id"] is not None}
@@ -739,8 +742,68 @@ class ApiMenuTests(BasePanelTest):
         self.assertEqual(res.status, 200, await res.text())
 
 
+    async def test_shortage_discount_menu_validation_and_new_texts_api(self):
+        items = await self.get_items()
+        flow = next(i for i in items if i["action_type"] == "purchase_confirm")
+        # دکمه‌های ویژه صفحه تأیید خرید فقط داخل همان گروه مجازند
+        for action_type, message_part in (
+            ("discount_code", "کد تخفیف"),
+            ("wallet_topup", "شارژ کیف پول"),
+            ("confirm_purchase", "تأیید خرید"),
+        ):
+            res = await self.req("POST", "/menu", self.base_item(
+                label="تست", action_type=action_type, response_text="", parent_id=None,
+            ))
+            self.assertEqual(res.status, 400, action_type)
+            fields = (await res.json())["fields"]
+            self.assertIn("parent_id", fields)
+            self.assertIn(message_part, fields["parent_id"])
+        # افزودن دکمه کد تخفیف و شارژ کمبود داخل گروه مجاز است
+        res = await self.req("POST", "/menu", self.base_item(
+            label="🎟 کد دوم", action_type="discount_code",
+            response_text="🚫 حذف دوم", parent_id=flow["id"],
+        ))
+        self.assertEqual(res.status, 201, await res.text())
+        created_discount = (await res.json())["item"]
+        self.assertEqual(created_discount["response_text"], "🚫 حذف دوم")
+        res = await self.req("POST", "/menu", self.base_item(
+            label="➕ شارژ دوم", action_type="wallet_topup", response_text="بی‌اثر",
+            parent_id=flow["id"],
+        ))
+        self.assertEqual(res.status, 201, await res.text())
+        created_topup = (await res.json())["item"]
+        self.assertEqual(created_topup["response_text"], "")
+
+        # همه متن‌های جدید در API متن‌ها هستند و از پنل قابل ویرایش‌اند
+        res = await self.req("GET", "/texts")
+        self.assertEqual(res.status, 200)
+        data = await res.json()
+        keys = {t["key"] for t in data["texts"]}
+        for key in (
+            "charge_approved_pending_text", "btn_continue_purchase",
+            "charge_pending_suggestion_text", "purchase_shortage_text",
+            "pending_purchase_expired_text", "pending_plan_unavailable_text",
+        ):
+            self.assertIn(key, keys)
+        for var in ("{price}", "{shortage}", "{suggested_amount}"):
+            self.assertIn(var, data["variables"])
+        updates = {
+            "purchase_shortage_text": "کمبود {shortage} / قیمت {price} / موجودی {balance}",
+            "charge_approved_pending_text": "تایید شد {balance}",
+            "btn_continue_purchase": "ادامه خرید",
+            "charge_pending_suggestion_text": "پیشنهاد {suggested_amount}",
+            "pending_purchase_expired_text": "منقضی شد",
+            "pending_plan_unavailable_text": "پلن حذف شد",
+        }
+        for key, value in updates.items():
+            res = await self.req("PUT", f"/texts/{key}", {"value": value})
+            self.assertEqual(res.status, 200, (key, await res.text()))
+            self.assertEqual(await db.get_text(key), value)
+
+
 class MenuMigrationTests(unittest.IsolatedAsyncioTestCase):
     """ارتقای دیتابیس نسخه اول (منوی مسطح ۸ گزینه‌ای) به درخت کامل بدون از دست رفتن تغییرات کاربر"""
+
 
     async def asyncSetUp(self):
         self.tmpdir = tempfile.TemporaryDirectory()
@@ -750,6 +813,91 @@ class MenuMigrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         db.DB_NAME = self._old_db_name
         self.tmpdir.cleanup()
+
+    async def test_live_legacy_flow_buttons_migrate_preserving_customizations(self):
+        await db.init_db()
+        old_sentence = "اگر موجودی کیف پول کافی نیست از قسمت شارژ کیف پول، حساب خودتو شارژ کن!"
+        custom_text = (
+            "📦 پلن انتخابی: {plan_title}\n"
+            "💵 قیمت: {plan_price}\n"
+            "💰 موجودی فعلی کیف پول شما: {balance}\n\n"
+            "در صورت تایید، مبلغ فوق از کیف پول شما کسر می‌شود.\n"
+            + old_sentence
+        )
+        async with aiosqlite.connect(db.DB_NAME) as conn:
+            conn.row_factory = aiosqlite.Row
+            cur = await conn.execute("SELECT * FROM menu_items WHERE action_type = 'purchase_confirm'")
+            flow = dict(await cur.fetchone())
+            cur = await conn.execute(
+                "SELECT * FROM menu_items WHERE parent_id = ? ORDER BY sort_order, id", (flow["id"],)
+            )
+            kids = [dict(r) for r in await cur.fetchall()]
+            confirm = next(k for k in kids if k["action_type"] == "confirm_purchase")
+            cancel = next(k for k in kids if k["action_type"] == "goto")
+            buy = None
+            cur = await conn.execute("SELECT * FROM menu_items WHERE legacy_key = 'menu_buy'")
+            buy = dict(await cur.fetchone())
+            # شبیه‌سازی دیتابیس زنده: تأیید/انصراف سفارشی + دکمه قدیمی builtin/start_charge + جمله قدیمی
+            await conn.execute(
+                "UPDATE menu_items SET label = ?, color = ?, response_text = ? WHERE id = ?",
+                ("🧾 صفحه سفارشی", "primary", custom_text, flow["id"]),
+            )
+            await conn.execute(
+                "UPDATE menu_items SET label = ?, color = ? WHERE id = ?",
+                ("✅ پرداخت سفارشی", "success", confirm["id"]),
+            )
+            await conn.execute(
+                "UPDATE menu_items SET label = ?, color = ? WHERE id = ?",
+                ("🚪 خروج سفارشی", "emoji_red", cancel["id"]),
+            )
+            await conn.execute(
+                "DELETE FROM menu_items WHERE parent_id = ? AND action_type IN ('wallet_topup', 'discount_code')",
+                (flow["id"],),
+            )
+            await conn.execute("UPDATE menu_items SET sort_order = 0 WHERE id = ?", (confirm["id"],))
+            await conn.execute("UPDATE menu_items SET sort_order = 2 WHERE id = ?", (cancel["id"],))
+            await conn.execute(
+                """INSERT INTO menu_items
+                   (parent_id, label, color, action_type, response_text, action_key, url,
+                    new_row, sort_order, is_active)
+                   VALUES (?, 'شارژ کیف پول', 'danger', 'builtin', '', 'start_charge', '', 1, 1, 1)""",
+                (flow["id"],),
+            )
+            await conn.execute(
+                "UPDATE bot_texts SET value = 'APPLY-CUSTOM' WHERE key = 'btn_apply_discount'"
+            )
+            await conn.execute(
+                "UPDATE bot_texts SET value = 'REMOVE-CUSTOM' WHERE key = 'btn_remove_discount'"
+            )
+            await conn.execute("DELETE FROM app_settings WHERE key = 'migration_flow_buttons_v1'")
+            await conn.commit()
+
+        await db.init_db()
+        await db.init_db()  # idempotent
+
+        items = await db.get_all_menu_items()
+        flow = next(i for i in items if i["id"] == flow["id"])
+        self.assertEqual(flow["label"], "🧾 صفحه سفارشی")
+        self.assertEqual(flow["color"], "primary")
+        self.assertNotIn(old_sentence, flow["response_text"])
+        self.assertIn("در صورت تایید، مبلغ فوق از کیف پول شما کسر می‌شود.", flow["response_text"])
+        self.assertEqual(flow["response_text"], flow["response_text"].strip())
+
+        kids = sorted(
+            [i for i in items if i["parent_id"] == flow["id"]],
+            key=lambda i: (i["sort_order"], i["id"]),
+        )
+        self.assertEqual([k["action_type"] for k in kids],
+                         ["confirm_purchase", "wallet_topup", "discount_code", "goto"])
+        self.assertEqual([k["label"] for k in kids],
+                         ["✅ پرداخت سفارشی", "💳 شارژ کیف پول", "APPLY-CUSTOM", "🚪 خروج سفارشی"])
+        self.assertEqual([k["color"] for k in kids], ["success", "danger", "default", "emoji_red"])
+        self.assertEqual(kids[1]["action_key"], None)
+        self.assertFalse(any(i["action_type"] == "builtin" and i["action_key"] == "start_charge"
+                             for i in items if i["parent_id"] == flow["id"]))
+        self.assertEqual(kids[2]["response_text"], "REMOVE-CUSTOM")
+        self.assertEqual(kids[3]["action_key"], str(buy["id"]))
+        self.assertEqual([k["sort_order"] for k in kids], [0, 1, 2, 3])
 
     async def test_v1_database_upgrades_preserving_customizations(self):
         async with aiosqlite.connect(db.DB_NAME) as conn:
@@ -818,7 +966,7 @@ class MenuMigrationTests(unittest.IsolatedAsyncioTestCase):
         await db.init_db()  # idempotent
 
         items = await db.get_all_menu_items()
-        self.assertEqual(len(items), 17)
+        self.assertEqual(len(items), 19)
         by_label = {i["label"]: i for i in items}
         buy = by_label["🛒 خرید ویژه"]
         self.assertEqual(buy["action_type"], "submenu")
@@ -837,8 +985,11 @@ class MenuMigrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(flow["action_type"], "purchase_confirm")
         self.assertEqual(flow["response_text"], "خلاصه {plan_title} / {plan_price} / {balance}")
         flow_kids = sorted([i for i in items if i["parent_id"] == flow["id"]], key=lambda i: i["sort_order"])
-        self.assertEqual([i["action_type"] for i in flow_kids], ["confirm_purchase", "goto"])
-        self.assertEqual(flow_kids[1]["action_key"], str(buy["id"]))
+        self.assertEqual([i["action_type"] for i in flow_kids],
+                         ["confirm_purchase", "wallet_topup", "discount_code", "goto"])
+        self.assertEqual([i["label"] for i in flow_kids],
+                         ["✅ تایید و پرداخت از کیف پول", "💳 شارژ کیف پول", "🏷 کد تخفیف", "🔙 انصراف"])
+        self.assertEqual(flow_kids[3]["action_key"], str(buy["id"]))
 
         wallet = by_label["💰 کیف پول"]
         self.assertEqual((wallet["action_type"], wallet["legacy_key"], wallet["color"], wallet["response_text"]),
@@ -1066,6 +1217,20 @@ class BotReflectionTests(BasePanelTest):
         await self.dp.feed_update(self.tg_bot, update)
         return self.last_method("SendMessage")
 
+    async def feed_message(self, text, user_id=777, first_name="Kasra"):
+        update = Update(
+            update_id=self.next_update_id(),
+            message=Message(
+                message_id=self.next_update_id(),
+                date=datetime.now(),
+                chat=Chat(id=user_id, type="private"),
+                from_user=User(id=user_id, is_bot=False, first_name=first_name),
+                text=text,
+            ),
+        )
+        await self.dp.feed_update(self.tg_bot, update)
+        return self.last_method()
+
     async def feed_callback(self, data, user_id=777, first_name="Kasra", message_text="منو"):
         update = Update(
             update_id=self.next_update_id(),
@@ -1191,13 +1356,13 @@ class BotReflectionTests(BasePanelTest):
         self.assertIn(config.format_toman(0), edit["payload"]["text"])
         rows = self.keyboard_rows(edit)
         self.assertEqual([r[0]["text"] for r in rows],
-                         ["✅ تایید و پرداخت از کیف پول", "🔙 انصراف", "🏷 کد تخفیف"])
+                         ["✅ تایید و پرداخت از کیف پول", "🏷 کد تخفیف", "🔙 انصراف"])
         self.assertRegex(rows[0][0]["callback_data"], r"^confirm_buy:[0-9a-f]{32}$")
         self.assertEqual([r[0]["callback_data"] for r in rows[1:]],
-                         [f"dm:{buy['id']}", "disc_apply:vol_30"])
+                         ["disc_apply:vol_30", f"cancel_buy:{buy['id']}"])
 
         # انصراف (goto به خرید) → برگشت به زیرمنوی دسته‌ها
-        await self.feed_callback(rows[1][0]["callback_data"])
+        await self.feed_callback(rows[2][0]["callback_data"])
         edit = self.last_method("EditMessageText")
         self.assertEqual(edit["payload"]["text"], "دسته بندی سرویس مورد نظرت رو انتخاب کن.")
         self.assertEqual(self.keyboard_rows(edit)[-1][0]["callback_data"], "db:0")
@@ -1405,6 +1570,8 @@ class BotReflectionTests(BasePanelTest):
         vol_cat = next(i for i in items if i["action_type"] == "plan_list" and i["action_key"] == "volume")
         flow = next(i for i in items if i["action_type"] == "purchase_confirm")
         confirm = next(i for i in items if i["action_type"] == "confirm_purchase")
+        discount = next(i for i in items if i["parent_id"] == flow["id"] and i["action_type"] == "discount_code")
+        topup = next(i for i in items if i["parent_id"] == flow["id"] and i["action_type"] == "wallet_topup")
         cancel = next(i for i in items if i["parent_id"] == flow["id"] and i["action_type"] == "goto")
 
         # 1) افزودن زیردکمه به «خرید سرویس» (سطح ۲)، زیرِ آن زیرمنوی دیگر (سطح ۳) و فرزند متنی (سطح ۴)
@@ -1591,7 +1758,10 @@ class BotReflectionTests(BasePanelTest):
             "url": "", "new_row": True, "is_active": True,
         })
         self.assertEqual(res.status, 200, await res.text())
-        res = await self.req("POST", "/menu/reorder", {"parent_id": flow["id"], "ids": [cancel["id"], confirm["id"]]})
+        res = await self.req("POST", "/menu/reorder", {
+            "parent_id": flow["id"],
+            "ids": [cancel["id"], confirm["id"], discount["id"], topup["id"]],
+        })
         self.assertEqual(res.status, 200, await res.text())
         res = await self.req("POST", "/menu", {
             "parent_id": flow["id"], "label": "📞 تماس با پشتیبانی", "color": "default",
@@ -1605,9 +1775,11 @@ class BotReflectionTests(BasePanelTest):
         edit = self.last_method("EditMessageText")
         self.assertIn("📦 پلن انتخابی: ۳۰ گیگابایت", edit["payload"]["text"])
         rows = self.keyboard_rows(edit)
+        # ترتیب ذخیره‌شده در پنل: انصراف، تأیید، کد تخفیف، دکمه اضافه (شارژ کیف پول در حالت موجودی کافی پنهان است)
+        self.assertEqual(len(rows), 4)
         self.assertRegex(rows[1][0]["callback_data"], r"^confirm_buy:[0-9a-f]{32}$")
         self.assertEqual([r[0]["callback_data"] for r in rows[:1] + rows[2:]],
-                         [f"dm:{buy['id']}", f"dm:{extra_id}", "disc_apply:vol_30"])
+                         [f"cancel_buy:{buy['id']}", "disc_apply:vol_30", f"dm:{extra_id}"])
         if menu_service.native_style_enabled():
             self.assertEqual((rows[1][0]["text"], rows[1][0].get("style")), ("✅ پرداخت نهایی", "success"))
             self.assertEqual((rows[0][0]["text"], rows[0][0].get("style")), ("🔙 بازگشت به خرید", "danger"))
@@ -1626,6 +1798,135 @@ class BotReflectionTests(BasePanelTest):
         self.assertEqual(edit["payload"]["text"], "دسته بندی سرویس مورد نظرت رو انتخاب کن.")
         res = await self.req("DELETE", f"/menu/{extra_id}")
         self.assertEqual(res.status, 200)
+
+    async def test_shortage_discount_buttons_custom_labels_colors_order_and_disable_in_bot(self):
+        items = await self.menu_items()
+        buy = next(i for i in items if i["legacy_key"] == "menu_buy")
+        flow = next(i for i in items if i["action_type"] == "purchase_confirm")
+        confirm = next(i for i in items if i["parent_id"] == flow["id"] and i["action_type"] == "confirm_purchase")
+        topup = next(i for i in items if i["parent_id"] == flow["id"] and i["action_type"] == "wallet_topup")
+        discount = next(i for i in items if i["parent_id"] == flow["id"] and i["action_type"] == "discount_code")
+        cancel = next(i for i in items if i["parent_id"] == flow["id"] and i["action_type"] == "goto")
+
+        # متای پیش‌نمایش زنده باید متن کمبود و برچسب حذف کد را از همان منبع بدهد
+        res = await self.req("GET", "/meta")
+        meta = await res.json()
+        type_keys = {t["key"] for t in meta["action_types"]}
+        self.assertIn("discount_code", type_keys)
+        self.assertIn("wallet_topup", type_keys)
+        self.assertEqual(meta["preview_shortage_text"],
+                         await menu_service.get_template("purchase_shortage_text"))
+        self.assertEqual(meta["preview_btn_remove_discount"],
+                         await menu_service.get_template("btn_remove_discount"))
+
+        await db.create_discount_code("TEST10", "TEST10", 10, 5, 1, None, None, True)
+
+        res = await self.req("PUT", f"/menu/{discount['id']}", {
+            "parent_id": flow["id"], "label": "🎟 کد ویژه", "color": "success",
+            "action_type": "discount_code", "response_text": "🚫 حذف ویژه",
+            "action_key": None, "url": "", "new_row": True, "is_active": True,
+        })
+        self.assertEqual(res.status, 200, await res.text())
+        res = await self.req("PUT", f"/menu/{topup['id']}", {
+            "parent_id": flow["id"], "label": "➕ افزایش موجودی", "color": "danger",
+            "action_type": "wallet_topup", "response_text": "",
+            "action_key": None, "url": "", "new_row": True, "is_active": True,
+        })
+        self.assertEqual(res.status, 200, await res.text())
+
+        await self.feed_start(first_name="Kasra")
+        await self.feed_callback("plan:vol_30")
+        rows = self.keyboard_rows(self.last_method("EditMessageText"))
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0][0]["text"], "✅ تایید و پرداخت از کیف پول")
+        self.assertEqual(rows[1][0]["text"], menu_service.decorate_label("🎟 کد ویژه", "success"))
+        self.assertEqual(rows[1][0]["callback_data"], "disc_apply:vol_30")
+        self.assertEqual(rows[2][0]["text"], "🔙 انصراف")
+        self.assertEqual(rows[2][0]["callback_data"], f"cancel_buy:{buy['id']}")
+        if menu_service.native_style_enabled():
+            self.assertEqual(rows[1][0].get("style"), "success")
+        # شارژ کمبود در حالت موجودی کافی پنهان است
+        self.assertNotIn("➕ افزایش موجودی", [r[0]["text"] for r in rows])
+
+        # اعمال کد تخفیف → برچسب حذف کد سفارشی از همان آیتم منو
+        await self.feed_callback(rows[1][0]["callback_data"], first_name="Kasra")
+        await self.feed_message("TEST10", first_name="Kasra")
+        quote_rows = self.keyboard_rows(self.last_method("EditMessageText"))
+        self.assertEqual(quote_rows[1][0]["text"],
+                         menu_service.decorate_label("🚫 حذف ویژه", "success"))
+        self.assertEqual(quote_rows[1][0]["callback_data"], "disc_remove:vol_30")
+        await self.feed_callback(quote_rows[1][0]["callback_data"], first_name="Kasra")
+        quote_rows = self.keyboard_rows(self.last_method("EditMessageText"))
+        self.assertEqual(quote_rows[1][0]["callback_data"], "disc_apply:vol_30")
+
+        # کمبود موجودی (موجودی صفر): شارژ و کد تخفیف با برچسب/رنگ/ترتیب ذخیره‌شده
+        confirm_cb = next(b["callback_data"] for r in quote_rows for b in r
+                          if b.get("callback_data", "").startswith("confirm_buy:"))
+        await self.feed_callback(confirm_cb, first_name="Kasra")
+        shortage_rows = self.keyboard_rows(self.last_method("EditMessageText"))
+        self.assertEqual([r[0]["text"] for r in shortage_rows], [
+            menu_service.decorate_label("➕ افزایش موجودی", "danger"),
+            menu_service.decorate_label("🎟 کد ویژه", "success"),
+            "🔙 انصراف",
+        ])
+        self.assertRegex(shortage_rows[0][0]["callback_data"], r"^topup_buy:\d+$")
+        self.assertEqual(shortage_rows[1][0]["callback_data"], "disc_apply:vol_30")
+        if menu_service.native_style_enabled():
+            self.assertEqual(shortage_rows[0][0].get("style"), "danger")
+            self.assertEqual(shortage_rows[1][0].get("style"), "success")
+
+        # جابه‌جایی دکمه کد تخفیف با دکمه‌های up/down؛ ربات همان ترتیب را رعایت می‌کند
+        res = await self.req("POST", f"/menu/{discount['id']}/move", {"direction": "up"})
+        self.assertEqual(res.status, 200, await res.text())
+        # ترتیب فرزندان: confirm, discount, topup, cancel → در کمبود: discount, topup, cancel
+        await self.feed_callback("plan:vol_30", first_name="Kasra")
+        normal_rows = self.keyboard_rows(self.last_method("EditMessageText"))
+        self.assertEqual([r[0]["callback_data"] for r in normal_rows[1:]],
+                         ["disc_apply:vol_30", f"cancel_buy:{buy['id']}"])
+        confirm_cb = next(b["callback_data"] for r in normal_rows for b in r
+                          if b.get("callback_data", "").startswith("confirm_buy:"))
+        await self.feed_callback(confirm_cb, first_name="Kasra")
+        shortage_rows = self.keyboard_rows(self.last_method("EditMessageText"))
+        self.assertEqual([r[0]["callback_data"] for r in shortage_rows[:2]],
+                         ["disc_apply:vol_30", shortage_rows[1][0]["callback_data"]])
+        self.assertEqual([r[0]["text"] for r in shortage_rows], [
+            menu_service.decorate_label("🎟 کد ویژه", "success"),
+            menu_service.decorate_label("➕ افزایش موجودی", "danger"),
+            "🔙 انصراف",
+        ])
+        res = await self.req("POST", f"/menu/{discount['id']}/move", {"direction": "up"})
+        self.assertEqual(res.status, 200, await res.text())
+        # ترتیب: discount, confirm, topup, cancel → در حالت عادی: discount, confirm, cancel
+        await self.feed_callback("plan:vol_30", first_name="Kasra")
+        normal_rows = self.keyboard_rows(self.last_method("EditMessageText"))
+        self.assertEqual([r[0]["callback_data"] for r in normal_rows[:2]],
+                         ["disc_apply:vol_30", next(b["callback_data"] for r in normal_rows for b in r
+                                                    if b.get("callback_data", "").startswith("confirm_buy:"))])
+        self.assertEqual(normal_rows[0][0]["text"], menu_service.decorate_label("🎟 کد ویژه", "success"))
+        # بازگرداندن ترتیب پیش‌فرض با down
+        for _ in range(2):
+            res = await self.req("POST", f"/menu/{discount['id']}/move", {"direction": "down"})
+            self.assertEqual(res.status, 200, await res.text())
+
+        # غیرفعال‌کردن کد تخفیف → در هر دو حالت از ربات حذف می‌شود
+        res = await self.req("PUT", f"/menu/{discount['id']}", {
+            "parent_id": flow["id"], "label": "🎟 کد ویژه", "color": "success",
+            "action_type": "discount_code", "response_text": "🚫 حذف ویژه",
+            "action_key": None, "url": "", "new_row": True, "is_active": False,
+        })
+        self.assertEqual(res.status, 200, await res.text())
+        await self.feed_callback("plan:vol_30", first_name="Kasra")
+        normal_rows = self.keyboard_rows(self.last_method("EditMessageText"))
+        self.assertEqual([r[0]["text"] for r in normal_rows],
+                         ["✅ تایید و پرداخت از کیف پول", "🔙 انصراف"])
+        self.assertNotIn("disc_apply:vol_30",
+                         [b.get("callback_data") for r in normal_rows for b in r])
+        confirm_cb = next(b["callback_data"] for r in normal_rows for b in r
+                          if b.get("callback_data", "").startswith("confirm_buy:"))
+        await self.feed_callback(confirm_cb, first_name="Kasra")
+        shortage_rows = self.keyboard_rows(self.last_method("EditMessageText"))
+        self.assertEqual([r[0]["text"] for r in shortage_rows],
+                         [menu_service.decorate_label("➕ افزایش موجودی", "danger"), "🔙 انصراف"])
 
     async def test_dynamic_texts_and_plans_reflected_in_bot(self):
         # ویرایش پیام خوش‌آمد از پنل

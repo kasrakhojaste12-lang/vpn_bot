@@ -15,6 +15,7 @@
     menuEditor: null,
     previewPath: [],
     previewPlan: null,
+    previewShortage: false,
     drag: null,
     dropTarget: null,
     _menuUI: null,
@@ -864,6 +865,8 @@
     if (t === 'url') return 'لینک';
     if (t === 'webapp') return 'وب‌اپ';
     if (t === 'confirm_purchase') return 'تأیید خرید';
+    if (t === 'discount_code') return 'کد تخفیف';
+    if (t === 'wallet_topup') return 'شارژ از کمبود';
     if (t === 'purchase_confirm') return 'صفحه سیستمی';
     return t;
   }
@@ -917,6 +920,8 @@
     if (t === 'plan_list') return true;
     if (t === 'goto') return true;
     if (t === 'confirm_purchase') return true;
+    if (t === 'discount_code') return true;
+    if (t === 'wallet_topup') return true;
     return t === 'text' || t === 'submenu';
   }
 
@@ -944,6 +949,7 @@
     state.menuEditor = null;
     state.previewPath = [];
     state.previewPlan = null;
+    state.previewShortage = false;
     buildMenuLayout(content);
   }
 
@@ -951,9 +957,10 @@
     const treeContainer = h('div', { id: 'menu-tree' });
     const editorContainer = h('div', { id: 'menu-editor' });
     const previewPathEl = h('div', { class: 'preview-path', id: 'preview-path' });
+    const previewControls = h('div', { class: 'preview-controls', id: 'preview-controls' });
     const previewContainer = h('div', { id: 'preview-chat', class: 'phone-chat' });
     const previewNote = h('div', { class: 'preview-note', id: 'preview-note' });
-    state._menuUI = { treeContainer, editorContainer, previewPathEl, previewContainer, previewNote };
+    state._menuUI = { treeContainer, editorContainer, previewPathEl, previewControls, previewContainer, previewNote };
 
     content.replaceChildren(
       h('div', { class: 'menu-layout' },
@@ -972,6 +979,7 @@
           h('section', { class: 'card' },
             h('h3', null, 'پیش‌نمایش زنده تلگرام (تعاملی)'),
             previewPathEl,
+            previewControls,
             h('div', { class: 'phone' },
               h('div', { class: 'phone-top' },
                 h('div', { class: 'phone-avatar' }, glyph('bot', 18)),
@@ -1458,19 +1466,24 @@
       builtinGroup.classList.toggle('hidden', t !== 'builtin');
       planCategoryGroup.classList.toggle('hidden', t !== 'plan_list');
       gotoGroup.classList.toggle('hidden', t !== 'goto');
-      responseField.classList.toggle('hidden', !['text', 'submenu', 'plan_list', 'purchase_confirm'].includes(t));
+      responseField.classList.toggle('hidden', !['text', 'submenu', 'plan_list', 'purchase_confirm', 'discount_code'].includes(t));
       urlField.classList.toggle('hidden', !['url', 'webapp'].includes(t));
 
       labelText.textContent = t === 'purchase_confirm' ? 'عنوان داخلی گروه' : 'متن دکمه (حداکثر ۶۴ نویسه)';
-      labelHint.textContent = t === 'purchase_confirm'
-        ? 'این عنوان فقط در پنل و درخت منو دیده می‌شود؛ «صفحه تأیید خرید» در ربات دکمه نیست.'
-        : (t === 'confirm_purchase' ? 'متن دکمه «تأیید خرید» که در صفحه خلاصه پلن نمایش داده می‌شود.' : '');
+      const labelHints = {
+        purchase_confirm: 'این عنوان فقط در پنل و درخت منو دیده می‌شود؛ «صفحه تأیید خرید» در ربات دکمه نیست.',
+        confirm_purchase: 'متن دکمه «تأیید خرید» که در حالت موجودی کافی در صفحه خلاصه پلن نمایش داده می‌شود.',
+        discount_code: 'برچسب دکمه «کد تخفیف» در حالت عادی. برچسب حالت حذف کد اعمال‌شده را در فیلد «متن پاسخ» تنظیم کنید.',
+        wallet_topup: 'برچسب دکمه شارژ کیف پول که فقط در حالت کمبود موجودی به‌جای دکمه تأیید نمایش داده می‌شود.',
+      };
+      labelHint.textContent = labelHints[t] || '';
 
       const responseTitles = {
         text: 'متن پاسخ (الزامی)',
         submenu: 'متن سرصفحه زیرمنو (اختیاری)',
         plan_list: 'متن سرصفحه لیست پلن‌ها (اختیاری)',
         purchase_confirm: 'متن صفحه تأیید خرید / خلاصه پلن (اختیاری)',
+        discount_code: 'برچسب دکمه در حالت حذف کد تخفیف (اختیاری)',
       };
       responseLabel.textContent = responseTitles[t] || 'متن پاسخ';
       const responseHints = {
@@ -1478,6 +1491,7 @@
         submenu: 'اختیاری؛ اگر خالی باشد نام دکمه نمایش داده می‌شود. متغیرهایی مثل {first_name} و {balance} قابل استفاده‌اند. دکمه بازگشت به‌صورت خودکار به این صفحه اضافه می‌شود.',
         plan_list: 'در این متن {category_title} با نام همین دکمه جایگزین می‌شود. متن پیش‌فرض: «' + ((state.meta.default_category_header || '').replace(/\n/g, ' / ')) + '». دکمه‌های پلن از تب «پلن‌ها» ساخته می‌شوند.',
         purchase_confirm: 'این متن هنگام انتخاب پلن نمایش داده می‌شود. متغیرها: {plan_title}، {plan_price}، {plan_duration}، {balance}. اگر خالی باشد متن پیش‌فرض استفاده می‌شود.',
+        discount_code: 'وقتی کد تخفیف اعمال شده باشد، این برچسب روی همان دکمه نمایش داده می‌شود؛ اگر خالی بماند «❌ حذف کد تخفیف» استفاده می‌شود. حداکثر ۶۴ نویسه.',
       };
       responseHint.textContent = responseHints[t] || '';
       urlHint.textContent = t === 'webapp'
@@ -1553,10 +1567,15 @@
         localFields.action_key = 'دسته پلن انتخاب‌شده نامعتبر است.';
       }
       if (payload.action_type === 'url' && !payload.url.trim()) localFields.url = 'آدرس لینک الزامی است.';
-      if (payload.action_type === 'confirm_purchase') {
+      if (['confirm_purchase', 'discount_code', 'wallet_topup'].includes(payload.action_type)) {
         const parentItem = payload.parent_id !== null ? itemById(payload.parent_id) : null;
         if (!parentItem || parentItem.action_type !== 'purchase_confirm') {
-          localFields.parent_id = 'دکمه «تأیید خرید» فقط داخل «صفحه تأیید خرید» قابل تعریف است.';
+          const parentMsgs = {
+            confirm_purchase: 'دکمه «تأیید خرید» فقط داخل «صفحه تأیید خرید» قابل تعریف است.',
+            discount_code: 'دکمه «کد تخفیف» فقط داخل «صفحه تأیید خرید» قابل تعریف است.',
+            wallet_topup: 'دکمه «شارژ کیف پول (کمبود موجودی)» فقط داخل «صفحه تأیید خرید» قابل تعریف است.',
+          };
+          localFields.parent_id = parentMsgs[payload.action_type];
         }
       }
       if (Object.keys(localFields).length) {
@@ -1658,6 +1677,10 @@
       goPreview(target > 0 ? chainTo(target) : []);
     } else if (t === 'confirm_purchase') {
       toast('این دکمه در ربات فرایند خرید از کیف پول را آغاز می‌کند.', '');
+    } else if (t === 'discount_code') {
+      toast('این دکمه در ربات صفحه دریافت کد تخفیف را باز می‌کند.', '');
+    } else if (t === 'wallet_topup') {
+      toast('این دکمه فقط در حالت کمبود موجودی نمایش داده می‌شود و جریان شارژ کیف پول را آغاز می‌کند.', '');
     } else if (t === 'submenu' || t === 'text' || t === 'plan_list') {
       state.previewPlan = null;
       goPreview(state.previewPath.concat([eff.id]));
@@ -1735,6 +1758,20 @@
       pathText += ' › پلن: ' + state.previewPlan.title;
     }
     if (ui.previewPathEl) ui.previewPathEl.textContent = pathText;
+    if (ui.previewControls) {
+      clear(ui.previewControls);
+      if (viewItem && viewItem.action_type === 'purchase_confirm') {
+        const modeBtn = (shortage, label) => h('button', {
+          class: 'btn sm' + (!!state.previewShortage === shortage ? '' : ' ghost'),
+          type: 'button',
+          onClick: () => { state.previewShortage = shortage; renderPreview(); },
+        }, label);
+        ui.previewControls.append(
+          modeBtn(false, '💳 موجودی کافی (تأیید خرید)'),
+          modeBtn(true, '⚠️ کمبود موجودی (شارژ کیف پول)')
+        );
+      }
+    }
 
     let note = 'گزینه‌های غیرفعال و غیرقابل‌نمایش در ربات پنهان می‌شوند (در این پیش‌نمایش کم‌رنگ نشان داده شده‌اند). روی دکمه‌های پیش‌نمایش کلیک کنید تا مثل تلگرام در زیرمنوها حرکت کنید.';
 
@@ -1786,24 +1823,51 @@
       chat.appendChild(previewBackRow(target, meta.preview_btn_back || '🔙 بازگشت'));
     } else if (viewItem.action_type === 'purchase_confirm') {
       const samplePlan = state.previewPlan || (state.menuPlans[0] || { title: 'پلن نمونه', price: 90000 });
-      const template = (viewItem.is_active && viewItem.response_text) || meta.default_plan_summary || '';
-      chat.appendChild(h('div', { class: 'bubble' }, renderPlaceholders(template, {
+      const priceVal = Number(samplePlan.price || 0);
+      const priceText = samplePlan.price_text || fmtToman(priceVal);
+      const planDuration = samplePlan.duration_text || '';
+      const shortageMode = !!state.previewShortage;
+      const sampleBalance = shortageMode ? (priceVal > 10000 ? 10000 : 0) : Math.max(priceVal, 10000);
+      const shortageAmount = Math.max(priceVal - sampleBalance, 0);
+      const textCtx = {
         plan_title: samplePlan.title,
-        plan_price: samplePlan.price_text || fmtToman(samplePlan.price),
-        plan_duration: samplePlan.duration_text || '',
-        balance: '0 تومان',
-      })));
-      const items = previewItemsFor(viewItem.id).filter((i) => i.is_active);
-      if (viewItem.is_active && items.some((i) => i.action_type === 'confirm_purchase')) {
-        appendPreviewRows(chat, items);
+        plan_price: priceText,
+        price: priceText,
+        final_price: priceText,
+        original_price: priceText,
+        plan_duration: planDuration,
+        balance: fmtToman(sampleBalance),
+        shortage: fmtToman(shortageAmount),
+      };
+      let template;
+      if (shortageMode) {
+        template = meta.preview_shortage_text || '🛒 پلن انتخابی: {plan_title}\n💵 قیمت: {price}\n\n👛 موجودی کیف پول شما: {balance}\n⚠️ برای پرداخت از کیف پول {shortage} کمبود دارید.';
       } else {
-        const buy = state.menuItems.find((i) => i.legacy_key === 'menu_buy');
-        appendPreviewRows(chat, [{ action_type: 'confirm_purchase', label: '✅ تایید و پرداخت از کیف پول', is_active: true }]);
-        chat.appendChild(previewBackRow(buy ? buy.id : 0, meta.preview_btn_back));
+        template = (viewItem.is_active && viewItem.response_text) || meta.default_plan_summary || '';
       }
-      chat.appendChild(h('div', { class: 'tg-rows' }, h('div', { class: 'tg-row' },
-        h('button', { class: 'tg-btn', type: 'button', onClick: () => toast('در ربات کد تخفیف درخواست می‌شود.', '') }, meta.preview_btn_apply_discount))));
-      note = 'این صفحه پس از انتخاب پلن در ربات نمایش داده می‌شود. متن آن (متن خلاصه پلن) و دکمه‌های تأیید/انصراف/اضافه‌شده از همین‌جا قابل ویرایش هستند.';
+      chat.appendChild(h('div', { class: 'bubble' }, renderPlaceholders(template, textCtx)));
+      const allItems = previewItemsFor(viewItem.id).filter((i) => i.is_active);
+      const flowItems = allItems.filter((i) => {
+        if (i.action_type === 'confirm_purchase') return !shortageMode;
+        if (i.action_type === 'wallet_topup') return shortageMode;
+        return true;
+      });
+      if (allItems.length) {
+        appendPreviewRows(chat, flowItems);
+      } else {
+        // fallback فقط وقتی گروه/page هنوز هیچ دکمه فعالی در دیتابیس ندارد
+        const buy = state.menuItems.find((i) => i.legacy_key === 'menu_buy');
+        const cancelTarget = buy ? String(buy.id) : '0';
+        const fallbackItems = shortageMode ? [
+          { action_type: 'wallet_topup', label: '💳 شارژ کیف پول', is_active: true },
+        ] : [
+          { action_type: 'confirm_purchase', label: '✅ تایید و پرداخت از کیف پول', is_active: true },
+        ];
+        fallbackItems.push({ action_type: 'discount_code', label: meta.preview_btn_apply_discount || '🏷 کد تخفیف', is_active: true });
+        fallbackItems.push({ action_type: 'goto', label: meta.preview_btn_back || '🔙 انصراف', action_key: cancelTarget, is_active: true });
+        appendPreviewRows(chat, fallbackItems);
+      }
+      note = 'این صفحه پس از انتخاب پلن در ربات نمایش داده می‌شود. متن خلاصه پلن، متن کمبود موجودی و همه دکمه‌ها (تأیید/شارژ کیف پول، کد تخفیف، انصراف) از همین‌جا و تب «متن‌های ربات» قابل ویرایش‌اند. با دکمه‌های بالا حالت موجودی کافی و کمبود موجودی را ببینید.';
     } else if (viewItem.action_type === 'builtin') {
       chat.appendChild(h('div', { class: 'bubble system' }, 'اکشن داخلی ربات: ' + builtinLabel(viewItem.action_key)));
     } else if (viewItem.action_type === 'url' || viewItem.action_type === 'webapp') {

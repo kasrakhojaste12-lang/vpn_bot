@@ -451,12 +451,12 @@ async def run():
 
             # ---------- 2) Menu tab: font + full tree + interactive preview ----------
             await cdp.evaluate("document.querySelector('.tab[data-tab=menu]').click()")
-            await cdp.wait_for("document.querySelectorAll('#menu-tree .tree-row').length === 16")
+            await cdp.wait_for("document.querySelectorAll('#menu-tree .tree-row').length === 18")
             await cdp.evaluate(SET_VALUE_JS)
             preview_buttons = await cdp.evaluate("document.querySelectorAll('#preview-chat .tg-btn').length")
             assert preview_buttons == 8, preview_buttons
             await cdp.evaluate("__themeAudit('dark')")
-            print("✓ منوی پیش‌فرض: 16 گزینه در درخت (شامل زیرمنوها)، 8 دکمه در پیش‌نمایش اصلی")
+            print("✓ منوی پیش‌فرض: 18 گزینه در درخت (شامل زیرمنوها)، 8 دکمه در پیش‌نمایش اصلی")
 
             # فونت استعداد (self-hosted)
             font_info = await cdp.evaluate("""(async () => {
@@ -489,9 +489,20 @@ async def run():
             await cdp.evaluate("__previewClick('۳۰ گیگابایت')")
             await cdp.wait_for("document.querySelector('#preview-chat .bubble').textContent.includes('پلن انتخابی: ۳۰ گیگابایت')")
             confirm_preview = await cdp.evaluate("__previewTexts()")
-            assert confirm_preview == ["✅ تایید و پرداخت از کیف پول", "🔙 انصراف", "🏷 کد تخفیف"], confirm_preview
+            assert confirm_preview == ["✅ تایید و پرداخت از کیف پول", "🏷 کد تخفیف", "🔙 انصراف"], confirm_preview
             assert "صفحه تأیید خرید" in await cdp.evaluate("document.querySelector('#preview-path').textContent")
+            assert await cdp.evaluate("document.querySelectorAll('#preview-controls button').length === 2")
             await cdp.screenshot(shots / "03b_preview_confirm.png")
+            # پیش‌نمایش حالت کمبود موجودی (هر دو حالت از همان آیتم‌های منو ساخته می‌شوند)
+            await cdp.evaluate("__clickText('#preview-controls button', '⚠️ کمبود موجودی (شارژ کیف پول)')")
+            await cdp.wait_for("document.querySelector('#preview-chat .bubble').textContent.includes('کمبود دارید')")
+            shortage_preview = await cdp.evaluate("__previewTexts()")
+            assert shortage_preview == ["💳 شارژ کیف پول", "🏷 کد تخفیف", "🔙 انصراف"], shortage_preview
+            shortage_bubble = await cdp.evaluate("document.querySelector('#preview-chat .bubble').textContent")
+            assert "پلن انتخابی: ۳۰ گیگابایت" in shortage_bubble and "تومان" in shortage_bubble, shortage_bubble
+            await cdp.screenshot(shots / "03c_preview_shortage.png")
+            await cdp.evaluate("__clickText('#preview-controls button', '💳 موجودی کافی (تأیید خرید)')")
+            await cdp.wait_for("__previewTexts().includes('✅ تایید و پرداخت از کیف پول')")
             # انصراف (goto) → برگشت به زیرمنوی خرید
             await cdp.evaluate("__previewClick('انصراف')")
             await cdp.wait_for("document.querySelector('#preview-chat .bubble').textContent.includes('دسته بندی سرویس مورد نظرت رو انتخاب کن')")
@@ -503,7 +514,7 @@ async def run():
             await cdp.wait_for("[...document.querySelectorAll('#preview-chat .tg-btn')].some(b => b.textContent.trim() === '🔙 بازگشت به منوی اصلی')")
             await cdp.evaluate("__previewClick('🔙 بازگشت به منوی اصلی')")
             await cdp.wait_for("document.querySelector('#preview-path').textContent.trim() === 'منوی اصلی'")
-            print("✓ پیش‌نمایش تعاملی: حرکت در زیرمنوها، انتخاب پلن، صفحه تأیید خرید، انصراف و بازگشت در همه سطوح")
+            print("✓ پیش‌نمایش تعاملی: حرکت در زیرمنوها، انتخاب پلن، صفحه تأیید خرید (موجودی کافی و کمبود)، انصراف و بازگشت")
 
             buy_id = await cdp.evaluate("__menuRow('🛒 خرید سرویس').dataset.id")
             print("  شناسه گزینه خرید:", buy_id)
@@ -526,7 +537,7 @@ async def run():
             await cdp.wait_for("__previewTexts().some(t => t === '🟡 🔥 پیشنهاد امروز')")
             await cdp.screenshot(shots / "04_menu_add_subbutton.png")
             await cdp.evaluate("__clickText('button', 'ساخت گزینه')")
-            await cdp.wait_for("document.querySelectorAll('#menu-tree .tree-row').length === 17")
+            await cdp.wait_for("document.querySelectorAll('#menu-tree .tree-row').length === 19")
             await cdp.wait_for("document.querySelector('#preview-path').textContent.trim() === 'منوی اصلی › 🛒 خرید سرویس'")
             await cdp.wait_for("__previewTexts().includes('🟡 🔥 پیشنهاد امروز')")
             # کلیک روی زیردکمه جدید در پیش‌نمایش → ورود به زیرمنوی خالی (فقط دکمه بازگشت به خرید)
@@ -547,7 +558,7 @@ async def run():
             await cdp.evaluate("__setValue('#f-type', 'submenu')")
             await cdp.evaluate("__setValue('#f-response', 'سطح سوم')")
             await cdp.evaluate("__clickText('button', 'ساخت گزینه')")
-            await cdp.wait_for("document.querySelectorAll('#menu-tree .tree-row').length === 18")
+            await cdp.wait_for("document.querySelectorAll('#menu-tree .tree-row').length === 20")
             await cdp.wait_for("!!__menuRow('📚 راهنمای ویژه')")
             await cdp.wait_for("document.querySelector('#preview-path').textContent.includes('پیشنهاد امروز')")
             await cdp.wait_for("__previewTexts().includes('📚 راهنمای ویژه')")
@@ -623,7 +634,7 @@ async def run():
             assert "زیرگزینه نیز همراه آن حذف می‌شود" in delete_msg, delete_msg
             await cdp.screenshot(shots / "08_delete_confirm.png")
             await cdp.evaluate("__clickText('.modal-overlay button', 'حذف')")
-            await cdp.wait_for("document.querySelectorAll('#menu-tree .tree-row').length === 16")
+            await cdp.wait_for("document.querySelectorAll('#menu-tree .tree-row').length === 18")
             await cdp.wait_for("!__menuRow('🔥 پیشنهاد امروز') && !__menuRow('📚 راهنمای ویژه')")
             await cdp.wait_for("!__previewTexts().some(t => t.includes('پیشنهاد امروز'))")
             print("✓ حذف زیرمنوی اضافه‌شده با دیالوگ تایید (حذف آبشاری زیرِ زیردکمه)")
@@ -647,7 +658,7 @@ async def run():
               };
             })()""" % buy_id, await_promise=True)
             print("  وضعیت ذخیره‌شده منو:", json.dumps(api_check, ensure_ascii=False))
-            assert api_check["total"] == 16 and api_check["rootCount"] == 9, api_check
+            assert api_check["total"] == 18 and api_check["rootCount"] == 9, api_check
             assert api_check["buyType"] == "submenu", api_check
             assert api_check["kids"] == [
                 {"label": "نامگذاری", "type": "plan_list"},
@@ -657,7 +668,7 @@ async def run():
             ], api_check
             assert api_check["volColor"] == "success", api_check
             assert api_check["volResponse"] == "پلن‌های {category_title}:", api_check
-            assert api_check["hasSubA"] is False and api_check["flowChildren"] == 2, api_check
+            assert api_check["hasSubA"] is False and api_check["flowChildren"] == 4, api_check
             print("✓ وضعیت نهایی منو در دیتابیس مطابق تغییرات پنل است")
 
             # ---------- 3) Texts tab ----------
@@ -1016,7 +1027,7 @@ async def run():
 
             # ---------- 7) Mobile view of menu tab ----------
             await cdp.evaluate("document.querySelector('.tab[data-tab=menu]').click()")
-            await cdp.wait_for("document.querySelectorAll('#menu-tree .tree-row').length === 16")
+            await cdp.wait_for("document.querySelectorAll('#menu-tree .tree-row').length === 18")
             await cdp.evaluate(SET_VALUE_JS)
             await cdp.send("Emulation.setDeviceMetricsOverride", {"width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": True})
             await asyncio.sleep(0.4)
@@ -1063,7 +1074,7 @@ async def run():
             await asyncio.sleep(0.3)
             light_tabs = [
                 ("overview", "!!document.querySelector('.stats-grid')"),
-                ("menu", "document.querySelectorAll('#menu-tree .tree-row').length >= 16"),
+                ("menu", "document.querySelectorAll('#menu-tree .tree-row').length >= 18"),
                 ("texts", "document.querySelectorAll('.text-card').length >= 18"),
                 ("users", "document.querySelectorAll('.tbl tbody tr').length >= 3"),
                 ("orders", "document.querySelectorAll('.tbl tbody tr').length >= 5"),
@@ -1123,9 +1134,9 @@ async def run():
                 "🎓 آموزش اتصال", "🆘 پشتیبانی", "🎁 دعوت دوستان (بونوس)", "🛍 باز کردن فروشگاه (Mini App)",
                 "🎁 دریافت تست",
             ], api_state["rootLabels"]
-            assert api_state["totalItems"] == 16
+            assert api_state["totalItems"] == 18
             assert api_state["buyChildren"] == ["نامگذاری", "📊 حجمی ویژه", "پیشنهاد ویژه", "🧾 صفحه تأیید خرید"], api_state["buyChildren"]
-            assert api_state["flowChildren"] == ["✅ تایید و پرداخت از کیف پول", "🔙 انصراف"], api_state["flowChildren"]
+            assert api_state["flowChildren"] == ["✅ تایید و پرداخت از کیف پول", "💳 شارژ کیف پول", "🏷 کد تخفیف", "🔙 انصراف"], api_state["flowChildren"]
             assert "راهنمای ویرایش‌شده از مرورگر" in api_state["helpText"]
             assert "vol_80" in api_state["planKeys"]
 

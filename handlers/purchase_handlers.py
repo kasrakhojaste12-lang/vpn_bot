@@ -22,9 +22,14 @@ from callback_data import (
     ServiceCategoryCallback, ApprovePurchaseCallback, RetryProvisioningCallback,
     RefundPurchaseCallback, RefundDecisionCallback,
     DiscountApplyCallback, DiscountRemoveCallback, DiscountBackCallback,
+    PurchaseCancelCallback, ResumePurchaseCallback,
 )
 from handlers.admin_input import bind_prompt, matches_prompt
-from handlers.dynamic_handlers import _release_purchase_draft, render_legacy_menu_view
+from handlers.dynamic_handlers import (
+    _release_purchase_draft,
+    render_legacy_menu_view,
+    render_target_view,
+)
 import provisioning
 from keyboards.admin_kb import (
     get_send_config_kb,
@@ -57,8 +62,30 @@ async def _active_draft(callback: CallbackQuery, state: FSMContext, step,
     return None
 
 
+async def _sync_pending_quote(user_id: int, plan: dict, discount: dict | None,
+                              balance: int) -> None:
+    """اگر خرید معلقی برای همین پلن وجود دارد، کد تخفیف/کمبود آن را با صفحه جدید همگام کن."""
+    try:
+        pending = await db.get_pending_purchase(int(user_id))
+    except Exception:
+        return
+    if not pending or pending.get("plan_key") != str(plan.get("plan_key") or ""):
+        return
+    price = int(discount["final_amount"]) if discount else int(plan.get("price") or 0)
+    shortage = max(price - int(balance or 0), 0)
+    try:
+        await db.update_pending_purchase(
+            int(user_id),
+            set_discount_code=True,
+            discount_code=(discount.get("code") if discount else None),
+            shortage_amount=shortage,
+        )
+    except Exception:
+        pass
+
+
 async def _show_quote(bot: Bot, state: FSMContext, user_id: int, plan: dict,
-                      chat_id: int, message_id: int, *, discount=None, renewal=None):
+                      chat_id: int, message_id: int | None, *, discount=None, renewal=None):
     # The button identifies this exact quote, never just the plan. A restart
     # invalidates outstanding screens rather than reconstructing an order.
     token = uuid.uuid4().hex
@@ -74,13 +101,63 @@ async def _show_quote(bot: Bot, state: FSMContext, user_id: int, plan: dict,
             [InlineKeyboardButton(text=await menu_service.get_template("btn_back"), callback_data="menu_renew")],
         ])
     else:
+        discount = discount if isinstance(discount, dict) else None
         text, markup = await menu_service.confirm_purchase_view(plan, balance, token, discount=discount)
     try:
+        if not chat_id or not message_id:
+            raise RuntimeError("missing confirm message")
+        await bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text, reply_markup=markup)
+    except Exception:
+        try:
+            sent = await bot.send_message(chat_id or user_id, text, reply_markup=markup)
+            message_id = sent.message_id
+        except Exception:
+            await state.clear()
+            await discounts.release_discount_dict(discount, user_id)
+            raise
+    data = {
+        "confirm_chat_id": chat_id or user_id, "confirm_message_id": message_id, "token": token,
+        "plan_key": plan["plan_key"], "plan": plan, "discount": discount,
+        "renewal": renewal,
+    }
+    await state.set_data(data)
+    await state.set_state(PurchaseStates.renew if renewal else PurchaseStates.confirm)
+    if renewal is None:
+        await _sync_pending_quote(user_id, plan, discount, balance)
+
+
+async def _show_shortage(bot: Bot, state: FSMContext, user_id: int, plan: dict,
+                         chat_id: int, message_id: int | None, *,
+                         discount=None, balance: int = 0, shortage: int = 0):
+    """نمایش صفحه کمبود موجودی، ثبت خرید معلق و غیرفعال‌کردن دکمه تأیید قبلی.
+
+    رزرو کد تخفیف آزاد می‌شود (سفارشی ثبت نشده) اما کد در خرید معلق ذخیره می‌ماند تا
+    هنگام ادامه پس از شارژ، دوباره اعتبارسنجی و رزرو شود.
+    """
+    token = uuid.uuid4().hex
+    balance = int(balance or 0)
+    shortage = max(0, int(shortage or 0))
+    if discount:
+        await discounts.release_discount_dict(discount, user_id)
+    pending = await db.upsert_pending_purchase(
+        int(user_id), str(plan["plan_key"]),
+        discount_code=(discount.get("code") if discount else None),
+        shortage_amount=shortage, checkout_token=token,
+    )
+    pending_id = int(pending["id"])
+    text, markup = await menu_service.purchase_shortage_view(
+        plan, balance, token, shortage, discount=discount, pending_id=pending_id,
+    )
+    chat_id = chat_id or user_id
+    try:
+        if not message_id:
+            raise RuntimeError("missing confirm message")
         await bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text, reply_markup=markup)
     except Exception:
         try:
             sent = await bot.send_message(chat_id, text, reply_markup=markup)
             message_id = sent.message_id
+            chat_id = int(sent.chat.id) if getattr(sent, "chat", None) else chat_id
         except Exception:
             await state.clear()
             await discounts.release_discount_dict(discount, user_id)
@@ -88,9 +165,10 @@ async def _show_quote(bot: Bot, state: FSMContext, user_id: int, plan: dict,
     await state.set_data({
         "confirm_chat_id": chat_id, "confirm_message_id": message_id, "token": token,
         "plan_key": plan["plan_key"], "plan": plan, "discount": discount,
-        "renewal": renewal,
+        "renewal": None, "shortage": True, "pending_id": pending_id,
     })
-    await state.set_state(PurchaseStates.renew if renewal else PurchaseStates.confirm)
+    await state.set_state(PurchaseStates.confirm)
+    return pending, token
 
 
 # ===================== نمایش دسته‌بندی‌های سرویس (مسیر قدیمی) =====================
@@ -134,6 +212,8 @@ async def cb_plan_selected(callback: CallbackQuery, callback_data: PlanCallback,
         return
 
     await _clear_purchase_state(state, callback.from_user.id)
+    # شروع انتخاب/خرید جدید، خرید معلق قبلی را باطل می‌کند
+    await db.clear_pending_purchase(callback.from_user.id)
     await _show_quote(callback.bot, state, callback.from_user.id, plan,
                       callback.message.chat.id, callback.message.message_id)
     await callback.answer()
@@ -250,11 +330,28 @@ async def cb_confirm_purchase(callback: CallbackQuery, callback_data: ConfirmPur
                 bot, user_id, plan["plan_key"], callback.from_user.username, discount=discount, **kwargs,
             )
     except services.InsufficientBalance as exc:
-        await _clear_purchase_state(state, user_id)
-        text = await menu_service.text(
-            "renew_insufficient_text" if renewing else "insufficient_balance_text",
-            balance=format_toman(exc.balance), plan_price=format_toman(expected),
-        )
+        if renewing:
+            await _clear_purchase_state(state, user_id)
+            text = await menu_service.text(
+                "renew_insufficient_text",
+                balance=format_toman(exc.balance), plan_price=format_toman(expected),
+            )
+        else:
+            # موجودی کافی نیست: هیچ سفارشی ثبت نمی‌شود؛ همان پیام به صفحه کمبود
+            # موجودی تبدیل می‌شود و دکمه پرداخت با دکمه شارژ کیف پول عوض می‌شود.
+            available = max(0, int(exc.balance))
+            final_price = int(expected)
+            shortage = max(final_price - available, 0)
+            if shortage <= 0:
+                shortage = 1
+            chat_id = callback.message.chat.id if callback.message else user_id
+            message_id = callback.message.message_id if callback.message else None
+            await _show_shortage(
+                bot, state, user_id, plan, chat_id, message_id,
+                discount=discount, balance=available, shortage=shortage,
+            )
+            await callback.answer()
+            return
     except services.ServiceError as exc:
         await _clear_purchase_state(state, user_id)
         error = await discounts.error_message(exc.error_code) if isinstance(exc, services.DiscountError) else str(exc)
@@ -263,6 +360,7 @@ async def cb_confirm_purchase(callback: CallbackQuery, callback_data: ConfirmPur
         return
     else:
         await state.clear()
+        await db.clear_pending_purchase(user_id)
         if result["duplicate"]:
             await callback.answer("این سفارش قبلاً ثبت شده است.")
             return
@@ -278,6 +376,78 @@ async def cb_confirm_purchase(callback: CallbackQuery, callback_data: ConfirmPur
     await callback.answer()
 
 
+@router.callback_query(PurchaseCancelCallback.filter())
+async def cb_purchase_cancel(callback: CallbackQuery, callback_data: PurchaseCancelCallback,
+                             state: FSMContext, bot: Bot):
+    """انصراف از صفحه تأیید خرید یا کمبود موجودی: پاک‌کردن کامل خرید معلق/رزروها."""
+    uid = int(callback.from_user.id)
+    data: dict = {}
+    try:
+        data = await state.get_data()
+    except Exception:
+        data = {}
+    token = data.get("token") if isinstance(data, dict) else None
+    kind = "renew" if isinstance(data, dict) and data.get("renewal") else "purchase"
+    await _clear_purchase_state(state, uid)
+    await db.clear_pending_purchase(uid)
+    if token:
+        try:
+            await db.abandon_checkout(uid, f"bot-{kind}:{token}")
+        except Exception:
+            pass
+    target = int(callback_data.target_id or 0)
+    first_name = callback.from_user.first_name or ""
+    text, markup = await render_target_view(target, first_name, uid, bot)
+    if callback.message is not None:
+        await callback.message.edit_text(text, reply_markup=markup)
+    await callback.answer()
+
+
+@router.callback_query(ResumePurchaseCallback.filter())
+async def cb_resume_purchase(callback: CallbackQuery, callback_data: ResumePurchaseCallback,
+                             state: FSMContext, bot: Bot):
+    """ادامه خرید معلق پس از تایید شارژ کیف پول (اعتبارسنجی دوباره کد تخفیف)."""
+    uid = int(callback.from_user.id)
+    pending = await db.get_pending_purchase_by_id(int(callback_data.pending_id), uid)
+    if not pending:
+        await callback.answer(str(await menu_service.text("pending_purchase_expired_text")), show_alert=True)
+        return
+    plan = await db.get_plan(pending["plan_key"])
+    if not plan:
+        await db.clear_pending_purchase(uid)
+        await callback.answer(str(await menu_service.text("pending_plan_unavailable_text")), show_alert=True)
+        return
+
+    await _clear_purchase_state(state, uid)
+    discount = None
+    discount_error = None
+    code = (pending.get("discount_code") or "").strip()
+    if code:
+        result = await discounts.apply_discount(uid, code, plan)
+        if result.get("ok"):
+            discount = result["discount"]
+        else:
+            discount_error = await discounts.error_message(result.get("error") or "not_found")
+            await db.update_pending_purchase(uid, set_discount_code=True, discount_code=None)
+
+    balance = (await db.get_wallet_summary(uid))["available"]
+    final_price = int(discount["final_amount"]) if discount else int(plan["price"])
+    chat_id = callback.message.chat.id if callback.message is not None else uid
+    message_id = callback.message.message_id if callback.message is not None else None
+    if int(balance) >= final_price:
+        await _show_quote(bot, state, uid, plan, chat_id, message_id, discount=discount)
+    else:
+        shortage = max(final_price - int(balance), 0)
+        await _show_shortage(
+            bot, state, uid, plan, chat_id, message_id,
+            discount=discount, balance=int(balance), shortage=shortage,
+        )
+    if discount_error:
+        await callback.answer(discount_error, show_alert=True)
+    else:
+        await callback.answer()
+
+
 # ===================== تمدید سرویس =====================
 
 @router.callback_query(F.data == "menu_renew")
@@ -286,6 +456,7 @@ async def cb_renew_list(callback: CallbackQuery, state: FSMContext):
 
     uid = callback.from_user.id
     await _clear_purchase_state(state, uid)
+    await db.clear_pending_purchase(uid)
     # Panel rows are sorted by application, not order creation: a late retry
     # can be the newest renewal even when it has a smaller transaction ID.
     accounts = {}
@@ -326,6 +497,7 @@ async def _show_renewal(callback: CallbackQuery, state: FSMContext, tx_id: int, 
         await callback.answer("این پلن دیگر برای تمدید موجود نیست.", show_alert=True)
         return
     await _clear_purchase_state(state, uid)
+    await db.clear_pending_purchase(uid)
     account = (service or {}).get("panel_username") or f"#{tx_id}"
     await _show_quote(callback.bot, state, uid, plan, callback.message.chat.id, callback.message.message_id,
                       renewal={"tx_id": tx_id, "account": account})

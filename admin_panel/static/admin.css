@@ -359,6 +359,8 @@ body:has(.modal-overlay[open]) { overflow-y: hidden; }
 .tg-btn.native-success { background: var(--tg-native-success); color: var(--tg-native-text); }
 .tg-btn.native-danger { background: var(--tg-native-danger); color: var(--tg-native-text); }
 .preview-path, .preview-note { text-align: center; }
+.preview-controls { display: flex; flex-wrap: wrap; gap: var(--space-2xs); justify-content: center; padding-block: var(--space-2xs); }
+.preview-controls:empty { display: none; }
 .preview-section-title { color: var(--preview-section-title); font-size: 12px; }
 
 /* Text library and settings */

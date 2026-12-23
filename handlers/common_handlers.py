@@ -151,9 +151,12 @@ async def cmd_support(message: Message, state: FSMContext, bot: Bot):
 async def cmd_cancel(message: Message, state: FSMContext):
     current_state = await state.get_state()
     current_data = await state.get_data()
-    was_active = current_state is not None or bool(current_data)
     uid = message.from_user.id if message.from_user else None
+    pending = await db.get_pending_purchase(uid) if uid is not None else None
+    was_active = current_state is not None or bool(current_data) or pending is not None
     await _clear_user_state(state, uid)
+    if uid is not None:
+        await db.clear_pending_purchase(uid)
 
     user = message.from_user
     first_name = (user.first_name or "") if user else ""

@@ -137,6 +137,8 @@ PANEL_RETRY_INTERVAL_SECONDS = _env_int("PANEL_RETRY_INTERVAL_SECONDS", 60)
 PANEL_RETRY_BASE_SECONDS = _env_int("PANEL_RETRY_BASE_SECONDS", 60)
 # حداکثر تلاش خودکار برای هر سفارش ناموفق (تلاش دستی محدودیتی ندارد)
 PANEL_MAX_AUTO_ATTEMPTS = _env_int("PANEL_MAX_AUTO_ATTEMPTS", 8)
+# مدت اعتبار «خرید معلق» پس از کمبود موجودی و شروع شارژ کیف پول (ساعت)
+PENDING_PURCHASE_TTL_HOURS = max(1, _env_int("PENDING_PURCHASE_TTL_HOURS", 24))
 
 SERVICE_NOTIFY_INTERVAL_MINUTES = _env_nonnegative_float("SERVICE_NOTIFY_INTERVAL_MINUTES", 5.0)
 SERVICE_NOTIFY_BATCH_SIZE = max(1, _env_int("SERVICE_NOTIFY_BATCH_SIZE", 100))

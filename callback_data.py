@@ -100,6 +100,21 @@ class DiscountBackCallback(CallbackData, prefix="disc_back"):
     plan_key: str
 
 
+class PurchaseTopupCallback(CallbackData, prefix="topup_buy"):
+    """شروع شارژ کیف پول از صفحه کمبود موجودی با حفظ خرید معلق"""
+    pending_id: int
+
+
+class PurchaseCancelCallback(CallbackData, prefix="cancel_buy"):
+    """انصراف از صفحه تأیید خرید/کمبود موجودی و پاک‌کردن خرید معلق"""
+    target_id: int
+
+
+class ResumePurchaseCallback(CallbackData, prefix="resume_buy"):
+    """ادامه خرید معلق پس از تایید شارژ کیف پول"""
+    pending_id: int
+
+
 class BroadcastAudienceCallback(CallbackData, prefix="bc_aud"):
     """انتخاب دسته گیرندگان پیام همگانی در ربات (فقط ادمین)"""
     audience: str

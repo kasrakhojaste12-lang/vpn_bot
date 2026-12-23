@@ -36,12 +36,17 @@ to generate the QR code image sent to customers with their subscription link.
   | `builtin` — اکشن داخلی ربات | Runs a fixed bot flow (`menu_my_services`, `menu_renew`, `start_charge`); label/color/position are editable, logic is preserved |
   | `goto` — پرش به منوی دیگر | Shows another menu (submenu/text/plan list) or the main menu (`0`) — used for e.g. the «انصراف» button |
   | `url` / `webapp` | Opens an external link / Telegram Mini App |
-  | `confirm_purchase` — تأیید خرید | The «تأیید و پرداخت از کیف پول» button; starts the real purchase flow; label/color/order editable, only allowed inside the purchase-confirm container |
-  | `purchase_confirm` — صفحه تأیید خرید | **System container** (not a button itself): its `response_text` is the plan-summary text (`{plan_title}`, `{plan_price}`, `{balance}`) and its children are the buttons shown after a plan is selected (confirm / cancel / any extra buttons you add) |
+  | `confirm_purchase` — تأیید خرید | The «✅ تایید و پرداخت از کیف پول» button shown in the enough-balance state; starts the real purchase flow; label/color/order editable, only allowed inside the purchase-confirm container |
+  | `discount_code` — کد تخفیف | The «🏷 کد تخفیف» button in both confirmation states; `label` is the apply label and `response_text` is the alternate label shown after a code is applied (remove code); label/color/order/active editable |
+  | `wallet_topup` — شارژ کیف پول | The «💳 شارژ کیف پول» button shown **only in the shortage state** (replaces confirm/pay); starts the existing top-up flow while keeping the pending purchase; label/color/order/active editable |
+  | `purchase_confirm` — صفحه تأیید خرید | **System container** (not a button itself): its `response_text` is the plan-summary text (`{plan_title}`, `{plan_price}`, `{balance}`) and its children are the buttons shown after a plan is selected. Default children order: confirm, wallet top-up, discount code, cancel → normal screen renders confirm/discount/cancel; shortage screen renders top-up/discount/cancel |
 - **Interactive live Telegram preview**: click buttons in the phone mock-up to navigate
   through submenus, plan lists and the purchase-confirm screen exactly like Telegram;
   a breadcrumb (e.g. `منوی اصلی › 🛒 خرید سرویس › حجمی`) and Back buttons work inside the
   preview too. Draft edits (unsaved label/colour/text) appear live in the preview.
+  On the purchase-confirm screen a two-button toggle switches between **موجودی کافی**
+  (confirm/discount/cancel) and **کمبود موجودی** (top-up/discount/cancel), rendering from
+  the same `menu_items` rows and `purchase_shortage_text` as the real bot.
 - **Button colors / styles** — see [Button colors](#button-colors) below.
 
 ### Automatic PasarGuard provisioning (after payment approval)
@@ -161,7 +166,11 @@ to generate the QR code image sent to customers with their subscription link.
   — credits the wallet atomically and sends the customer the editable
   `charge_approved_text` with `{amount}` and `{new_balance}` plus a single inline button
   (editable `btn_charge_approved_buy`, default «🛒 خرید») whose callback opens the purchase
-  flow directly (`dm:<menu_buy id>` or `menu_buy` fallback).
+  flow directly (`dm:<menu_buy id>` or `menu_buy` fallback). If the user has an active
+  pending purchase created from a shortage screen, the customer instead receives editable
+  `charge_approved_pending_text` (`{balance}`, `{plan_title}`, `{shortage}`, …) with
+  editable `btn_continue_purchase` (default «🛒 ادامه فرآیند خرید»), which re-validates the
+  stored discount code and re-opens the same plan's confirmation or updated shortage screen.
 - **Direct purchase payment**: the existing provisioning/config-delivery messages
   (`provisioning_pending_text`, `config_delivery_text` + QR) are kept as the only messages;
   no extra “payment approved” message is sent, avoiding duplicates.
@@ -442,6 +451,35 @@ to generate the QR code image sent to customers with their subscription link.
   never crash the bot or stop the broadcast; progress is saved to the `broadcasts` table and
   the admin who started it gets a final report in Telegram.
 
+### Purchase confirmation, shortage and pending purchase
+- **Normal confirmation screen** (after picking a plan) shows the plan/price/balance summary
+  and the default buttons «✅ تایید و پرداخت از کیف پول»، «🏷 کد تخفیف»، «🔙 انصراف» — the
+  old «شارژ کیف پول» button and the old “charge your wallet first” sentence are removed
+  from this state (the legacy `builtin/start_charge` child is migrated into the editable
+  `wallet_topup` menu item, hidden in the enough-balance state).
+- **Confirm/pay** checks the wallet against the **final price** (after discount). Enough
+  balance → the existing atomic instant/manual purchase flow runs with all idempotency and
+  charge-only-after-delivery rules. Not enough → **no order is created and nothing is
+  charged**; the same message is edited into the editable `purchase_shortage_text`
+  (`{plan_title}`, `{price}`, `{balance}`, `{shortage}`; amounts formatted with thousands
+  separator + «تومان») and the confirm button is replaced by «💳 شارژ کیف پول» while the
+  discount and cancel buttons remain.
+- **Pending purchase** is stored in the `pending_purchases` table (one per user: plan,
+  discount code, shortage, unique message token, expiry). It survives browsing the bot,
+  and is cleared by purchase success, «انصراف», `/cancel`, choosing another plan, renewal,
+  or expiry after `PENDING_PURCHASE_TTL_HOURS` (default **24h**, configurable in `.env`).
+- **Top-up from shortage** starts the existing charge flow with the shortage amount
+  suggested via editable `charge_pending_suggestion_text` (`{suggested_amount}`,
+  `{plan_title}`); the user may still pay another amount. If the wallet is still short
+  after approval and «ادامه فرآیند خرید» is pressed, the updated shortage is shown; a code
+  that expired or reached its limit is removed with the normal discount error alert.
+- On shortage, the discount reservation is released (no order exists) while the code is
+  kept on the pending purchase and re-validated/re-reserved when continuing, so usage
+  limits are never consumed by an abandoned shortage purchase.
+- New editable texts: `purchase_shortage_text`, `charge_approved_pending_text`,
+  `btn_continue_purchase`, `charge_pending_suggestion_text`, `pending_purchase_expired_text`,
+  `pending_plan_unavailable_text`; all button labels above are editable `menu_items`.
+
 ### Discount codes
 - **Web panel** tab **کدهای تخفیف**: full CRUD (create/edit/enable-disable/delete), optional
   auto-generated 8-character code, unique case-insensitive codes, percent 1–100, optional
@@ -449,13 +487,15 @@ to generate the QR code image sent to customers with their subscription link.
   (stored as unix seconds; entered in local time), optional restriction to specific plans
   (none = all plans), active toggle. Per-code stats: successful uses, active reservations,
   remaining uses, total discount given, and the list of users/transactions that used it.
-- **Bot purchase flow**: the plan-confirm screen now has a **«🏷 کد تخفیف»** button
-  (editable `btn_apply_discount`) and also accepts a typed code directly while on that
-  screen. Validation errors are clear, editable Persian texts: missing/invalid, inactive,
+- **Bot purchase flow**: the plan-confirm screen has a **«🏷 کد تخفیف»** menu item
+  (type `discount_code`; label/color/order editable in the menu tab, migrated from
+  `btn_apply_discount`/`btn_remove_discount`) and also accepts a typed code directly while
+  on that screen. Validation errors are clear, editable Persian texts: missing/invalid, inactive,
   expired, total limit reached, per-user limit exceeded, not valid for the selected plan
   (`discount_error_*` keys). On success the editable `discount_applied_text` shows the
   original price, discount %, discount amount and final price; a **«❌ حذف کد تخفیف»**
-  button (`btn_remove_discount`) removes the code before paying. The discounted amount is
+  button (the same item's alternate `response_text`, default «❌ حذف کد تخفیف») removes
+  the code before paying. The discounted amount is
   charged atomically, stored on the transaction (`amount` = final price,
   `original_amount`, `discount_code`, `discount_amount`) and in `discount_redemptions`, and
   shown in the admin order notification and orders table. Mini App `/api/buy` also accepts
@@ -652,6 +692,7 @@ Edit `.env`:
 | `PANEL_RETRY_INTERVAL_SECONDS` | Interval of the background auto-retry loop, default `60` (`0` disables it) |
 | `PANEL_RETRY_BASE_SECONDS` | Backoff base for auto-retry of failed orders (`base × 2^(attempts-1)`, capped at 1 hour), default `60` |
 | `PANEL_MAX_AUTO_ATTEMPTS` | Max automatic attempts per failed order, default `8` (manual retries are unlimited) |
+| `PENDING_PURCHASE_TTL_HOURS` | Lifetime of a pending purchase created after an insufficient-balance screen, default `24` hours (minimum `1`) |
 | `BROADCAST_MESSAGES_PER_SECOND` | Broadcast send rate limit in messages/second, default `20` (clamped to 1–25) |
 | `BROADCAST_EXPIRY_SOON_DAYS` | Window in days for the «expired / near-expiry» broadcast audience, default `3` |
 | `SERVICE_NOTIFY_INTERVAL_MINUTES` | Service notification check interval in minutes (paid + trial ended messages), default `5` (`0` disables the background job) |
@@ -749,7 +790,7 @@ of them are now rows in `menu_items` (exact same labels, colours, ordering and t
 | Main button | Sub-buttons the bot showed | How it is stored after migration |
 |---|---|---|
 | 🛒 خرید سرویس | «نامگذاری»، «حجمی»، «پیشنهاد ویژه» (categories) → plan list per category | `submenu` + 3 × `plan_list` children (`unlimited` / `volume` / `special`) |
-| (after selecting a plan) | «✅ تایید و پرداخت از کیف پول» + «🔙 انصراف» on the plan-summary screen | system container `🧾 صفحه تأیید خرید` (`purchase_confirm`) → `confirm_purchase` + `goto` (back to 🛒 خرید سرویس) |
+| (after selecting a plan) | «✅ تایید و پرداخت از کیف پول»، «🏷 کد تخفیف»، «🔙 انصراف» (and «💳 شارژ کیف پول» only when balance is short) | system container `🧾 صفحه تأیید خرید` (`purchase_confirm`) → `confirm_purchase` + `wallet_topup` + `discount_code` + `goto` (back to 🛒 خرید سرویس) |
 | 📦 سرویس‌های من | none (bot flow) | `builtin` → `menu_my_services` |
 | ♻️ تمدید سرویس | none (bot flow) | `builtin` → `menu_renew` |
 | 💰 کیف پول + شارژ | «💳 شارژ کیف پول» | `submenu` → `builtin` child `start_charge` |
@@ -766,11 +807,17 @@ each `plan_list` row in the tree has a 📦 shortcut button. The category's own 
 (label, colour, position, header text) is edited in the menu tree.
 
 The plan-summary (purchase-confirm) screen: edit its **text** (with `{plan_title}`,
-`{plan_price}`, `{balance}`) and its **buttons** (the confirm button, the cancel `goto`,
-and any extra buttons you add) by opening the system node `🧾 صفحه تأیید خرید` in the tree.
+`{plan_price}`, `{balance}`) and its **buttons** (confirm/pay, wallet top-up for the
+shortage state, discount code — whose alternate label lives in the «متن پاسخ» field —
+cancel `goto`, and any extra buttons you add) by opening the system node
+`🧾 صفحه تأیید خرید` in the tree. Order/color/active state apply to both states; the bot
+hides the pay button in shortage and hides the top-up button in the normal state.
 Protections that keep sales working:
 - the system container cannot be created from scratch, converted, or deleted;
 - the last active `confirm_purchase` button cannot be disabled, converted or deleted;
+- `discount_code`, `wallet_topup` and `confirm_purchase` can only be created/kept inside
+  `purchase_confirm`; all three, plus the cancel `goto`, support reorder/move and
+  enable/disable;
 - a submenu containing the system container cannot be deleted until the container is moved;
 - the purchase handler still falls back to the standard confirm/cancel keyboard if the
   container is missing or misconfigured.
@@ -784,7 +831,7 @@ render the same dynamic views. The old v1 text keys (`buy_categories_text`,
 
 ### Managing menu options
 - **Tree view**: the menu tab shows the full hierarchy (root → submenus → plan
-  categories → purchase-confirm container → confirm/cancel). Rows are expandable
+  categories → purchase-confirm container → confirm/top-up/discount/cancel). Rows are expandable
   implicitly (children are always shown indented) and clickable to edit. The editor has a
   breadcrumb (`منوی اصلی › … › current item`) with clickable parents.
 - **Add root option**: «＋ افزودن گزینه».
@@ -807,6 +854,8 @@ render the same dynamic views. The old v1 text keys (`buy_categories_text`,
   container's parent). A path/breadcrumb above the phone shows the current position.
 - Only `text` response is required for `text` items; `plan_list`, `submenu` and
   `purchase_confirm` header texts are optional (defaults are used when empty).
+  For `discount_code`, `response_text` is the optional alternate label used once a code
+  has been applied (empty falls back to «❌ حذف کد تخفیف»).
 
 Texts support Telegram HTML (`<b>`, `<code>`, <i>…) and placeholders. Unknown placeholders
 are left untouched. The bot reads menu and texts from SQLite on every click/message, so
@@ -1122,7 +1171,7 @@ python -m unittest discover -s tests -t . -v
 Covers:
 - unauthenticated access blocked on every admin API, security headers, CSRF, setup/login/
   logout, password change, rate limiting, env admin sync, setup token;
-- default seeded menu tree (16 items, exact original labels/layout/callbacks plus the new «🎁 دریافت تست» item) and bot
+- default seeded menu tree (18 items, exact labels/layout plus the purchase-confirm discount/top-up children) and bot
   metadata for the editor;
 - menu CRUD, validation for every action type (`goto` targets/self, `plan_list`
   categories, `builtin` keys, `confirm_purchase`/`purchase_confirm` rules), colors,
@@ -1217,14 +1266,27 @@ Covers:
   web settings validation/auth/CSRF and `/transactions` history + `/orders/{id}/refund`.
 - instant wallet delivery (`tests/test_instant_delivery.py`, 16 tests): default-on
   immediate provisioning with one wallet charge and admin info without buttons; insufficient
-  balance old prompt/no order; PasarGuard outage releases hold, retry button, single charge
+  balance shortage screen (`purchase_shortage_text`, 90% shortfall example, no order/no
+  charge); PasarGuard outage releases hold, retry button, single charge
   after successful retry; double-tap and concurrent purchases (one service, non-negative
   balance); discount final price/usage count with idempotent retry; switch OFF / max amount
   fallback to old flow; coexistence with auto-approve (no double processing) and receipt
   orders kept on the old path; instant renewals/add-volume; Mini App buy/renew idempotency
   (incl. discount retry); settings/texts API validation + CSRF/auth; order `instant_delivery`
   marker/history and refund rules.
-- **Runtime test count: 164 tests (`python -m unittest discover -s tests -t .`), all passing.**
+- purchase shortage/pending flow (`tests/test_purchase_shortage.py`, 6 tests): exact normal
+  confirm layout and shortage amount, top-up suggestion, full receipt → admin approval →
+  `charge_approved_pending_text` + «🛒 ادامه فرآیند خرید» → confirmation → instant delivery
+  charged once, double-tap safety; discounted shortage computed from final price with
+  reservation release/re-reserve; re-validation of exhausted code and still-insufficient
+  updated numbers; pending expiry/cancel/new-plan/`/cancel` clearing and normal buy-button
+  fallback; all new texts and labels editable.
+- menu migration (`test_live_legacy_flow_buttons_migrate_preserving_customizations`):
+  live-style old flow (`confirm` + `builtin/start_charge` + cancel + old charge sentence)
+  upgrades to confirm/wallet_topup/discount_code/goto preserving custom labels/colors/text
+  and removing only the old sentence; `discount_code`/`wallet_topup` validation, admin text
+  keys/variables, custom labels/colors, reorder and disable reflected in the real bot.
+- **Runtime test count: 252 tests (`python -m unittest discover -s tests -t .`), all passing.**
   The mandatory-membership tests cover default-off behavior, single-message combined
   `/start` welcome + join buttons (no main menu for non-members), blocking all
   commands/menu callbacks/purchases before verification, the not-joined/success/verified
@@ -1239,7 +1301,8 @@ Covers:
 
 Optional real-browser UI test (headless Chrome/Edge via DevTools protocol, takes
 screenshots; skipped if no browser is found). It verifies the self-hosted Estedad font
-is loaded, the interactive preview navigation (including plan summary and Back),
+is loaded, the interactive preview navigation (including plan summary, both enough-balance
+and shortage preview states, and Back),
 adding a sub-button and sub-sub-button under «خرید سرویس», renaming/recoloring an
 existing sub-button, reordering, deleting with confirmation, mobile layout, the
 light/dark/auto theme toggle on login and all panel tabs (including contrast and
@@ -1478,8 +1541,8 @@ vpn_bot/
 
 - There is exactly **one** system purchase-confirm container (`purchase_confirm`) in the
   database; it is created by the initial seed/migration, cannot be created from the panel,
-  converted to another type, or deleted. Its children (confirm/cancel/extra buttons) are
-  fully editable. Deleting a submenu that contains the container is blocked until the
+  converted to another type, or deleted. Its children (confirm_purchase, wallet_topup,
+  discount_code, cancel and extra buttons) are fully editable, reorderable and toggleable. Deleting a submenu that contains the container is blocked until the
   container is moved to another parent.
 - Plan buttons inside `plan_list` categories are generated from the `plans` table
   (title + price + order); to edit individual plan labels/prices use the «پلن‌ها» tab.

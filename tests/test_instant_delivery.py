@@ -633,7 +633,7 @@ class InstantBotFlowTests(InstantBase):
         self.assertEqual(len(self.photos_to(mark2, uid)), 0)
         self.assertEqual(len(self.sends_to(mark2, ADMIN_ID)), 0)
 
-    async def test_bot_insufficient_balance_shows_old_prompt_and_creates_no_order(self):
+    async def test_bot_insufficient_balance_shows_shortage_topup_and_creates_no_order(self):
         uid = 7202
         await self.make_user(uid, 10000)
         await self.feed_callback("plan:instant_plan", uid, first_name="Ali")
@@ -650,11 +650,25 @@ class InstantBotFlowTests(InstantBase):
         edits = [m["payload"] for m in self.calls_since(mark, "EditMessageText")]
         self.assertTrue(edits)
         expected = await menu_service.text(
-            "insufficient_balance_text",
+            "purchase_shortage_text",
+            plan_title="پلن فوری ۱۲ گیگ",
+            price=config.format_toman(50000),
             balance=config.format_toman(10000),
-            plan_price=config.format_toman(50000),
+            shortage=config.format_toman(40000),
         )
         self.assertEqual(edits[-1]["text"], expected)
+        self.assertIn(config.format_toman(40000), edits[-1]["text"])
+        markup = edits[-1].get("reply_markup") or {}
+        rows = markup.get("inline_keyboard") or []
+        self.assertEqual([r[0]["text"] for r in rows], ["💳 شارژ کیف پول", "🏷 کد تخفیف", "🔙 انصراف"])
+        self.assertRegex(rows[0][0]["callback_data"], r"^topup_buy:\d+$")
+        self.assertEqual(rows[1][0]["callback_data"], "disc_apply:instant_plan")
+        self.assertTrue(rows[2][0]["callback_data"].startswith("cancel_buy:"))
+        pending = await db.get_pending_purchase(uid)
+        self.assertIsNotNone(pending)
+        self.assertEqual(pending["plan_key"], "instant_plan")
+        self.assertEqual(pending["shortage_amount"], 40000)
+        self.assertIsNone(pending["discount_code"])
 
     async def test_bot_renewal_double_tap_extends_once_and_charges_once(self):
         uid = 7203

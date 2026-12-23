@@ -128,8 +128,11 @@ async def buy_plan_detailed(bot: Bot, telegram_id: int, plan_key: str,
         tx_id = int(result["tx_id"])
 
     if result.get("duplicate"):
+        await db.clear_pending_purchase(int(telegram_id))
         return _duplicate_order(await db.get_transaction(tx_id))
 
+    # ثبت موفق سفارش (این کاربر دیگر خرید معلق قبلی ندارد)
+    await db.clear_pending_purchase(int(telegram_id))
     outcome = await handle_new_purchase(bot, tx_id)
     tx = await db.get_transaction(tx_id)
     return {
@@ -372,6 +375,19 @@ async def build_buy_now_markup(label_key: str = "btn_charge_approved_buy"):
     )
 
 
+async def _pending_continue_markup(pending_id: int):
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+    from callback_data import ResumePurchaseCallback
+
+    label = await menu_service.get_template("btn_continue_purchase")
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text=label,
+            callback_data=ResumePurchaseCallback(pending_id=int(pending_id)).pack(),
+        )
+    ]])
+
+
 async def _approved_buy_markup():
     return await build_buy_now_markup("btn_charge_approved_buy")
 
@@ -401,17 +417,41 @@ async def approve_charge(bot: Bot, tx_id: int, amount: int) -> int:
     # اطلاعات لازم برای پیام تایید (مبلغ و موجودی جدید) در دسترس هندلرهاست
     tx = await db.get_transaction(tx_id)
     try:
-        user = await db.get_user(int(tx["user_id"]))
+        uid = int(tx["user_id"])
+        user = await db.get_user(uid)
         first_name = menu_service.safe_first_name((user or {}).get("first_name") or "")
-        text = await menu_service.text(
-            "charge_approved_text",
-            amount=format_toman(amount),
-            new_balance=format_toman(new_balance),
-            tx_id=str(tx_id),
-            first_name=first_name,
-        )
-        markup = await _approved_buy_markup()
-        await bot.send_message(int(tx["user_id"]), text, reply_markup=markup)
+        pending = await db.get_pending_purchase(uid)
+        plan_title = ""
+        if pending is not None:
+            plan = await db.get_plan(pending["plan_key"])
+            if plan is None:
+                await db.clear_pending_purchase(uid)
+                pending = None
+            else:
+                plan_title = html.escape(str(plan.get("title") or pending["plan_key"]))
+        if pending is not None:
+            text = await menu_service.text(
+                "charge_approved_pending_text",
+                amount=format_toman(amount),
+                new_balance=format_toman(new_balance),
+                balance=format_toman(new_balance),
+                tx_id=str(tx_id),
+                first_name=first_name,
+                plan_title=plan_title,
+                shortage=format_toman(int(pending.get("shortage_amount") or 0)),
+            )
+            markup = await _pending_continue_markup(int(pending["id"]))
+        else:
+            text = await menu_service.text(
+                "charge_approved_text",
+                amount=format_toman(amount),
+                new_balance=format_toman(new_balance),
+                balance=format_toman(new_balance),
+                tx_id=str(tx_id),
+                first_name=first_name,
+            )
+            markup = await _approved_buy_markup()
+        await bot.send_message(uid, text, reply_markup=markup)
     except Exception as exc:
         logger.warning(
             "ارسال پیام تایید شارژ به کاربر %s ناموفق بود: %s",

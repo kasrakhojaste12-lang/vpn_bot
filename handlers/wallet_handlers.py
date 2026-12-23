@@ -6,6 +6,8 @@
 - فوروارد فیش به ادمین با دکمه تایید/رد
 - FSM ادمین برای وارد کردن مبلغ فیش و به‌روزرسانی موجودی کاربر
 """
+import html
+
 from aiogram import Router, F, Bot
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
@@ -14,7 +16,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 import database as db
 import menu_service
 from config import ADMIN_IDS, format_toman
-from callback_data import ChargeDecisionCallback
+from callback_data import ChargeDecisionCallback, PurchaseTopupCallback
 from handlers.admin_input import bind_prompt, matches_prompt
 from handlers.dynamic_handlers import _release_purchase_draft, render_legacy_menu_view
 from keyboards.admin_kb import get_charge_decision_kb, get_charge_reject_reason_kb
@@ -39,13 +41,43 @@ async def cb_wallet_menu(callback: CallbackQuery, bot: Bot, state: FSMContext):
 
 # ===================== شروع فرآیند شارژ =====================
 
-@router.callback_query(F.data == "start_charge")
-async def cb_start_charge(callback: CallbackQuery, state: FSMContext):
+async def _begin_charge_flow(callback: CallbackQuery, state: FSMContext,
+                             pending: dict | None = None) -> None:
+    """شروع جریان موجود شارژ کیف پول؛ در صورت وجود خرید معلق، مبلغ پیشنهادی کمبود
+    نمایش داده می‌شود و خرید معلق در دیتابیس حفظ می‌شود (پاک نمی‌شود)."""
+    uid = callback.from_user.id if callback.from_user else None
     await _release_purchase_draft(callback, state)
     text = await menu_service.text("charge_info_text")
+    if pending is None and uid is not None:
+        pending = await db.get_pending_purchase(int(uid))
+    if pending:
+        plan = await db.get_plan(pending["plan_key"])
+        plan_title = html.escape(str((plan or {}).get("title") or pending["plan_key"]))
+        suggestion = await menu_service.text(
+            "charge_pending_suggestion_text",
+            suggested_amount=format_toman(int(pending.get("shortage_amount") or 0)),
+            plan_title=plan_title,
+        )
+        text = f"{text}\n\n{suggestion}"
     await callback.message.edit_text(text, reply_markup=await menu_service.back_to_main_markup())
     await state.set_state(WalletStates.waiting_receipt)
     await callback.answer()
+
+
+@router.callback_query(F.data == "start_charge")
+async def cb_start_charge(callback: CallbackQuery, state: FSMContext):
+    await _begin_charge_flow(callback, state)
+
+
+@router.callback_query(PurchaseTopupCallback.filter())
+async def cb_purchase_topup(callback: CallbackQuery, callback_data: PurchaseTopupCallback,
+                            state: FSMContext):
+    uid = int(callback.from_user.id)
+    pending = await db.get_pending_purchase_by_id(int(callback_data.pending_id), uid)
+    if not pending:
+        await callback.answer(str(await menu_service.text("pending_purchase_expired_text")), show_alert=True)
+        return
+    await _begin_charge_flow(callback, state, pending=pending)
 
 
 @router.message(WalletStates.waiting_receipt, F.photo)

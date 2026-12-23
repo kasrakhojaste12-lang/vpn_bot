@@ -39,6 +39,8 @@ from callback_data import (
     DynamicBackCallback,
     DynamicMenuCallback,
     PlanCallback,
+    PurchaseCancelCallback,
+    PurchaseTopupCallback,
 )
 import defaults as default_values
 from config import format_toman
@@ -127,6 +129,22 @@ ACTION_TYPES: dict[str, dict] = {
         "allowed_parent_types": ["purchase_confirm"],
         "hint": "این دکمه فقط داخل «صفحه تأیید خرید» قرار می‌گیرد و با کلیک روی آن خرید از کیف پول انجام می‌شود. متن، رنگ و ترتیب آن قابل تغییر است.",
     },
+    "discount_code": {
+        "label": "کد تخفیف (اعمال/حذف کد تخفیف)",
+        "creatable": True,
+        "needs_response": False,
+        "needs_url": False,
+        "allowed_parent_types": ["purchase_confirm"],
+        "hint": "این دکمه در صفحه تأیید خرید (و حالت کمبود موجودی) نمایش داده می‌شود. «متن دکمه» برچسب حالت اعمال کد و فیلد «متن پاسخ» برچسب حالت حذف کد اعمال‌شده است. متن، رنگ، ترتیب و فعال/غیرفعال بودن آن قابل تغییر است.",
+    },
+    "wallet_topup": {
+        "label": "شارژ کیف پول (فقط در حالت کمبود موجودی)",
+        "creatable": True,
+        "needs_response": False,
+        "needs_url": False,
+        "allowed_parent_types": ["purchase_confirm"],
+        "hint": "فقط وقتی موجودی کیف پول برای پرداخت کافی نیست، جای دکمه «تأیید و پرداخت» را می‌گیرد و جریان شارژ کیف پول را با حفظ خرید معلق شروع می‌کند. متن، رنگ، ترتیب و فعال/غیرفعال بودن آن قابل تغییر است.",
+    },
     "purchase_confirm": {
         "label": "صفحه تأیید خرید (گروه سیستمی دکمه‌ها)",
         "creatable": False,
@@ -209,10 +227,10 @@ def _goto_target(item: dict) -> int:
         return 0
 
 
-def build_button(item: dict, quote_token: str | None = None):
+def build_button(item: dict, quote_token: str | None = None, flow_context: dict | None = None):
     """ساخت InlineKeyboardButton از یک ردیف menu_items. در صورت غیرقابل‌نمایش None.
 
-    quote_token فقط برای دکمه‌های confirm_purchase داخل «صفحه تأیید خرید» لازم است.
+    quote_token و flow_context فقط برای دکمه‌های داخل «صفحه تأیید خرید» لازم است.
     """
     if InlineKeyboardButton is None:
         return None
@@ -220,7 +238,13 @@ def build_button(item: dict, quote_token: str | None = None):
     if action_type == "purchase_confirm":
         return None  # گروه سیستمی، خودش دکمه نیست
 
-    label = decorate_label(item.get("label", ""), item.get("color", "default"))
+    raw_label = item.get("label", "")
+    if action_type == "discount_code":
+        if flow_context is None:
+            return None
+        if flow_context.get("discount_applied"):
+            raw_label = (item.get("response_text") or "").strip() or "❌ حذف کد تخفیف"
+    label = decorate_label(raw_label, item.get("color", "default"))
     if not label:
         return None
 
@@ -235,14 +259,30 @@ def build_button(item: dict, quote_token: str | None = None):
         kwargs["callback_data"] = DynamicMenuCallback(id=int(item["id"])).pack()
     elif action_type == "goto":
         target = _goto_target(item)
-        if target > 0:
+        if flow_context is not None:
+            # داخل صفحه تأیید خرید/کمبود موجودی، دکمه پرش همان «انصراف» است
+            kwargs["callback_data"] = PurchaseCancelCallback(target_id=target).pack()
+        elif target > 0:
             kwargs["callback_data"] = DynamicMenuCallback(id=target).pack()
         else:
             kwargs["callback_data"] = DynamicBackCallback(target_id=0).pack()
     elif action_type == "confirm_purchase":
-        if not quote_token:
+        if not quote_token or flow_context is None or flow_context.get("mode") != "normal":
             return None
         kwargs["callback_data"] = ConfirmPurchaseCallback(key=quote_token).pack()
+    elif action_type == "discount_code":
+        plan_key = str((flow_context or {}).get("plan_key") or "")
+        if (flow_context or {}).get("discount_applied"):
+            kwargs["callback_data"] = DiscountRemoveCallback(plan_key=plan_key).pack()
+        else:
+            kwargs["callback_data"] = DiscountApplyCallback(plan_key=plan_key).pack()
+    elif action_type == "wallet_topup":
+        if flow_context is None or flow_context.get("mode") != "shortage":
+            return None
+        pending_id = int((flow_context or {}).get("pending_id") or 0)
+        if pending_id <= 0:
+            return None
+        kwargs["callback_data"] = PurchaseTopupCallback(pending_id=pending_id).pack()
     elif action_type == "url":
         url = (item.get("url") or "").strip()
         if not url:
@@ -262,11 +302,12 @@ def build_button(item: dict, quote_token: str | None = None):
     return InlineKeyboardButton(**kwargs)
 
 
-def _rows_from_items(items: list[dict], quote_token: str | None = None) -> list[list]:
+def _rows_from_items(items: list[dict], quote_token: str | None = None,
+                     flow_context: dict | None = None) -> list[list]:
     """تبدیل لیست گزینه‌ها به ردیف‌های کیبورد بر اساس new_row"""
     rows: list[list] = []
     for item in items:
-        button = build_button(item, quote_token=quote_token)
+        button = build_button(item, quote_token=quote_token, flow_context=flow_context)
         if button is None:
             continue
         if not rows or int(item.get("new_row", 1)) == 1:
@@ -543,28 +584,55 @@ async def plan_list_view(item: dict, extra: dict | None = None) -> tuple[str, ob
 
 
 async def confirm_purchase_view(plan: dict, balance: int, quote_token: str,
-                                discount: dict | None = None) -> tuple[str, object]:
-    """صفحه خلاصه پلن قبل از خرید: متن از گروه purchase_confirm و دکمه‌ها از فرزندان آن.
+                                discount: dict | None = None,
+                                *, shortage: int | None = None,
+                                pending_id: int | None = None) -> tuple[str, object]:
+    """صفحه خلاصه پلن / کمبود موجودی: متن و دکمه‌ها کاملاً از دیتابیس.
 
-    اگر گروه سیستمی حذف/غیرفعال شده باشد، برای جلوگیری از خراب‌شدن فروش، همان
-    کیبورد پیش‌فرض قبلی (تأیید + انصراف) به‌صورت fallback ساخته می‌شود.
-    در صورت وجود discount (رزرو کد تخفیف)، خلاصه با قیمت اصلی/درصد تخفیف/مبلغ
-    نهایی نمایش داده می‌شود و دکمه حذف کد اضافه می‌گردد؛ در غیر این صورت دکمه
-    «کد تخفیف» به صفحه اضافه می‌شود.
+    - حالت عادی (`shortage is None`): متن از گروه purchase_confirm (یا
+      discount_applied_text در صورت کد تخفیف) و دکمه‌ها از فرزندان فعال آن؛
+      دکمه مخصوص کمبود (`wallet_topup`) در این حالت پنهان است.
+    - حالت کمبود (`shortage` عدد): متن از `purchase_shortage_text` و دکمه‌ها از
+      همان فرزندان فعال، با جایگزینی دکمه تأیید با دکمه شارژ (`wallet_topup`).
+    ترتیب/برچسب/رنگ/فعال‌بودن همه دکمه‌ها از همان ردیف‌های menu_items می‌آید تا
+    ربات و پیش‌نمایش پنل هیچ‌گاه از هم جدا نشوند.
     """
     plan_key = str(plan.get("plan_key") or "")
     price_int = int(plan.get("price") or 0)
     plan_duration = await plan_duration_text(plan)
     flow = await db.get_active_flow_item()
 
+    percent = 0
+    discount_amount = 0
+    final_price = price_int
     if discount:
         percent = max(0, min(100, int(discount.get("percent") or 0)))
         discount_amount = (price_int * percent) // 100
         final_price = max(0, price_int - discount_amount)
+
+    plan_title = html.escape(str(plan.get("title") or ""))
+    if shortage is not None:
+        shortage_int = max(0, int(shortage or 0))
+        template = await get_template("purchase_shortage_text")
+        message = render(
+            template,
+            plan_title=plan_title,
+            price=format_toman(final_price),
+            plan_price=format_toman(final_price),
+            final_price=format_toman(final_price),
+            original_price=format_toman(price_int),
+            balance=format_toman(int(balance or 0)),
+            shortage=format_toman(shortage_int),
+            plan_duration=plan_duration,
+            discount_code=html.escape(str((discount or {}).get("code") or "")),
+            discount_percent=str(percent),
+            discount_amount=format_toman(discount_amount),
+        )
+    elif discount:
         template = await get_template("discount_applied_text")
         message = render(
             template,
-            plan_title=html.escape(str(plan.get("title") or "")),
+            plan_title=plan_title,
             plan_duration=plan_duration,
             plan_price=format_toman(price_int),
             original_price=format_toman(price_int),
@@ -578,41 +646,64 @@ async def confirm_purchase_view(plan: dict, balance: int, quote_token: str,
         template = (flow or {}).get("response_text") or default_values.default_plan_summary_text()
         message = render(
             template,
-            plan_title=html.escape(str(plan.get("title") or "")),
+            plan_title=plan_title,
             plan_price=format_toman(price_int),
             balance=format_toman(int(balance or 0)),
             plan_duration=plan_duration,
         )
 
+    mode = "shortage" if shortage is not None else "normal"
+    flow_context = {
+        "mode": mode,
+        "plan_key": plan_key,
+        "pending_id": int(pending_id or 0),
+        "discount_applied": bool(discount),
+    }
     rows: list[list] = []
+    children: list[dict] = []
     if flow:
         children = await db.get_menu_children(int(flow["id"]), only_active=True)
-        if any(c.get("action_type") == "confirm_purchase" for c in children):
-            rows = _rows_from_items(children, quote_token=quote_token)
+        rows = _rows_from_items(children, quote_token=quote_token, flow_context=flow_context)
 
-    if not rows and InlineKeyboardButton is not None:
-        rows = [
-            [InlineKeyboardButton(
-                text="✅ تایید و پرداخت از کیف پول",
-                callback_data=ConfirmPurchaseCallback(key=quote_token).pack(),
-            )],
-            [InlineKeyboardButton(text=await get_template("btn_back"), callback_data="menu_buy")],
-        ]
-
-    if InlineKeyboardButton is not None:
-        if discount:
-            disc_label = await get_template("btn_remove_discount")
-            rows.append([InlineKeyboardButton(
-                text=disc_label,
-                callback_data=DiscountRemoveCallback(plan_key=plan_key).pack(),
-            )])
+    if not children and InlineKeyboardButton is not None:
+        # fallback فقط وقتی گروه سیستمی وجود ندارد (دیتابیس‌های بسیار قدیمی)
+        apply_label = await get_template("btn_apply_discount")
+        remove_label = await get_template("btn_remove_discount")
+        buy = await db.get_menu_item_by_legacy_key("menu_buy")
+        cancel_target = int(buy["id"]) if buy and buy.get("is_active") else 0
+        fallback_items = []
+        if shortage is None:
+            fallback_items.append({
+                "action_type": "confirm_purchase", "color": "default",
+                "label": "✅ تایید و پرداخت از کیف پول",
+            })
         else:
-            disc_label = await get_template("btn_apply_discount")
-            rows.append([InlineKeyboardButton(
-                text=disc_label,
-                callback_data=DiscountApplyCallback(plan_key=plan_key).pack(),
-            )])
+            fallback_items.append({
+                "action_type": "wallet_topup", "color": "default",
+                "label": "💳 شارژ کیف پول",
+            })
+        fallback_items.append({
+            "action_type": "discount_code", "color": "default",
+            "label": apply_label, "response_text": remove_label,
+        })
+        fallback_items.append({
+            "action_type": "goto", "color": "default",
+            "label": await get_template("btn_back"), "action_key": str(cancel_target),
+        })
+        rows = _rows_from_items(
+            fallback_items, quote_token=quote_token, flow_context=flow_context
+        )
     return message, _markup(rows)
+
+
+async def purchase_shortage_view(plan: dict, balance: int, quote_token: str,
+                                 shortage: int, discount: dict | None = None,
+                                 pending_id: int | None = None) -> tuple[str, object]:
+    """نمای حالت کمبود موجودی (wrapper خوانا برای confirm_purchase_view)."""
+    return await confirm_purchase_view(
+        plan, balance, quote_token, discount=discount,
+        shortage=shortage, pending_id=pending_id,
+    )
 
 
 # ===================== اطلاعات متا برای پنل مدیریت =====================

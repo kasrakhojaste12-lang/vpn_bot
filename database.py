@@ -8,9 +8,11 @@
 """
 import aiosqlite
 import json
+import re
 import time
 from datetime import datetime
 from config import DB_NAME, SUPPORT_USERNAME
+import config
 
 _PLAN_JSON = """json_object('plan_key', plan_key, 'price', price, 'title', title,
                            'type', type, 'volume_gb', volume_gb, 'users', users,
@@ -421,6 +423,23 @@ async def init_db():
                 PRIMARY KEY (user_id, idempotency_key)
             ) WITHOUT ROWID
         """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS pending_purchases (
+                id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id           INTEGER NOT NULL UNIQUE,
+                plan_key          TEXT NOT NULL,
+                discount_code     TEXT,
+                shortage_amount   INTEGER NOT NULL DEFAULT 0,
+                checkout_token    TEXT,
+                expires_at        INTEGER NOT NULL,
+                created_at        TEXT DEFAULT CURRENT_TIMESTAMP,
+                updated_at        TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pending_purchases_expires "
+            "ON pending_purchases(expires_at)"
+        )
         await db.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_transactions_user_idempotency "
             "ON transactions(user_id, idempotency_key) "
@@ -493,6 +512,7 @@ async def init_db():
             await _migrate_menu_v2(db)
         # برچسب‌گذاری گزینه‌های منوی پیش‌فرضی که دستور مستقیم دارند (مثل /support)
         await _migrate_command_menu_keys(db)
+        await _migrate_flow_buttons(db)
         if "trials" not in existing_tables:
             await _migrate_trial_menu_item(db)
         await db.commit()
@@ -695,6 +715,135 @@ async def _migrate_menu_v2(conn) -> None:
         # 5) کلیدهای متنی قدیمی که محتوایشان به پاسخ گزینه‌های منو منتقل شد
         for key in OBSOLETE_TEXT_KEYS:
             await conn.execute("DELETE FROM bot_texts WHERE key = ?", (key,))
+    finally:
+        conn.row_factory = previous_row_factory
+
+
+async def _migrate_flow_buttons(conn) -> None:
+    """یک‌بار ارتقای دکمه‌های صفحه تأیید خرید: افزودن دکمه‌های کد تخفیف و شارژ
+    کمبود موجودی به‌صورت آیتم‌های منو، تبدیل دکمه قدیمی شارژ (builtin) به آیتم
+    قابل ویرایش، و حذف جمله قدیمی «شارژ کیف پول» از متن صفحه.
+
+    تنظیمات و برچسب/رنگ/ترتیب سفارشی موجود حفظ می‌شود و اجرای دوباره بی‌اثر است.
+    """
+    cursor = await conn.execute(
+        "SELECT value FROM app_settings WHERE key = 'migration_flow_buttons_v1'"
+    )
+    row = await cursor.fetchone()
+    if row and str(row[0]) == "1":
+        return
+
+    previous_row_factory = conn.row_factory
+    conn.row_factory = aiosqlite.Row
+    try:
+        cursor = await conn.execute(
+            """SELECT * FROM menu_items
+               WHERE action_type = 'purchase_confirm'
+               ORDER BY is_active DESC, id LIMIT 1"""
+        )
+        flow = await cursor.fetchone()
+        if flow is None:
+            return
+        flow_id = int(flow["id"])
+
+        # حذف جمله قدیمی راهنمای شارژ از متن خلاصه خرید (فقط همین متن مشخص)
+        old_text = flow["response_text"] or ""
+        old_sentence = "اگر موجودی کیف پول کافی نیست از قسمت شارژ کیف پول، حساب خودتو شارژ کن!"
+        if old_sentence in old_text:
+            new_text = re.sub(r"\n{3,}", "\n\n", old_text.replace(old_sentence, "")).strip()
+            await conn.execute(
+                "UPDATE menu_items SET response_text = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (new_text, flow_id),
+            )
+
+        cursor = await conn.execute(
+            "SELECT * FROM menu_items WHERE parent_id = ? ORDER BY sort_order, id",
+            (flow_id,),
+        )
+        children = [dict(r) for r in await cursor.fetchall()]
+
+        # تبدیل دکمه قدیمی «شارژ کیف پول» (builtin/start_charge) به آیتم مخصوص کمبود موجودی
+        for child in children:
+            if child["action_type"] == "builtin" and child["action_key"] == "start_charge":
+                label = (child["label"] or "").strip()
+                if label == "شارژ کیف پول":
+                    label = "💳 شارژ کیف پول"
+                await conn.execute(
+                    """UPDATE menu_items
+                       SET action_type = 'wallet_topup', action_key = NULL, label = ?,
+                           response_text = '', updated_at = CURRENT_TIMESTAMP
+                       WHERE id = ?""",
+                    (label, child["id"]),
+                )
+                child["action_type"] = "wallet_topup"
+                child["action_key"] = None
+                child["label"] = label
+                child["response_text"] = ""
+
+        async def current_text(key: str, fallback: str) -> str:
+            c = await conn.execute("SELECT value FROM bot_texts WHERE key = ?", (key,))
+            r = await c.fetchone()
+            value = (r[0] if r else None) or ""
+            return value.strip() or fallback
+
+        apply_label = await current_text("btn_apply_discount", "🏷 کد تخفیف")
+        remove_label = await current_text("btn_remove_discount", "❌ حذف کد تخفیف")
+
+        confirm_idx = next(
+            (i for i, c in enumerate(children) if c["action_type"] == "confirm_purchase"), -1
+        )
+
+        async def add_child(action_type: str, label: str, response_text: str, pos: int) -> None:
+            c = await conn.execute(
+                """INSERT INTO menu_items
+                   (parent_id, label, color, action_type, response_text, action_key, url,
+                    new_row, sort_order, is_active)
+                   VALUES (?, ?, 'default', ?, ?, NULL, '', 1, ?, 1)""",
+                (flow_id, label, action_type, response_text, pos),
+            )
+            item = {
+                "id": c.lastrowid, "parent_id": flow_id, "label": label,
+                "color": "default", "action_type": action_type,
+                "response_text": response_text, "action_key": None, "url": "",
+                "new_row": 1, "sort_order": pos, "is_active": 1,
+            }
+            children.insert(pos, item)
+
+        has_topup = any(c["action_type"] == "wallet_topup" for c in children)
+        if not has_topup:
+            pos = confirm_idx + 1 if confirm_idx >= 0 else len(children)
+            await add_child("wallet_topup", "💳 شارژ کیف پول", "", pos)
+
+        has_discount = any(c["action_type"] == "discount_code" for c in children)
+        if not has_discount:
+            topup_idx = next(
+                (i for i, c in enumerate(children) if c["action_type"] == "wallet_topup"), -1
+            )
+            if topup_idx >= 0:
+                pos = topup_idx + 1
+            elif confirm_idx >= 0:
+                pos = confirm_idx + 1
+            else:
+                pos = next(
+                    (i for i, c in enumerate(children) if c["action_type"] == "goto"),
+                    len(children),
+                )
+            await add_child("discount_code", apply_label, remove_label, pos)
+
+        # بازنویسی ترتیب فقط برای همین فرزندان (حفظ ترتیب نسبی موجود)
+        for idx, child in enumerate(children):
+            if int(child.get("sort_order", -1)) != idx:
+                await conn.execute(
+                    "UPDATE menu_items SET sort_order = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (idx, child["id"]),
+                )
+
+        await conn.execute(
+            """INSERT INTO app_settings (key, value, updated_at)
+               VALUES ('migration_flow_buttons_v1', '1', CURRENT_TIMESTAMP)
+               ON CONFLICT(key) DO UPDATE SET
+                   value = excluded.value, updated_at = CURRENT_TIMESTAMP"""
+        )
     finally:
         conn.row_factory = previous_row_factory
 
@@ -1062,6 +1211,177 @@ async def _checkout_cancelled(conn, user_id: int, key: str) -> bool:
         "SELECT 1 FROM cancelled_checkout_keys WHERE user_id = ? AND idempotency_key = ?", (user_id, key)
     )
     return await cursor.fetchone() is not None
+
+
+# ===================== خرید معلق (پس از کمبود موجودی) =====================
+
+def _pending_ttl_seconds(ttl_seconds: int | None = None) -> int:
+    if ttl_seconds is not None:
+        return max(1, int(ttl_seconds))
+    hours = max(1, int(getattr(config, "PENDING_PURCHASE_TTL_HOURS", 24) or 24))
+    return hours * 3600
+
+
+async def upsert_pending_purchase(user_id: int, plan_key: str, *,
+                                  discount_code: str | None = None,
+                                  shortage_amount: int = 0,
+                                  checkout_token: str | None = None,
+                                  now_ts: int | None = None,
+                                  ttl_seconds: int | None = None) -> dict:
+    """ثبت/به‌روزرسانی خرید معلق یک کاربر (یک ردیف فعال برای هر کاربر)."""
+    now = int(now_ts if now_ts is not None else time.time())
+    expires_at = now + _pending_ttl_seconds(ttl_seconds)
+    code = str(discount_code).strip() if discount_code else None
+    code = code or None
+    token = str(checkout_token).strip() if checkout_token else None
+    token = token or None
+    shortage = max(0, int(shortage_amount or 0))
+    async with aiosqlite.connect(DB_NAME, isolation_level=None) as db:
+        db.row_factory = aiosqlite.Row
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            await db.execute(
+                "DELETE FROM pending_purchases WHERE user_id = ? AND expires_at <= ?",
+                (int(user_id), now),
+            )
+            cursor = await db.execute(
+                "SELECT id FROM pending_purchases WHERE user_id = ?", (int(user_id),)
+            )
+            existing = await cursor.fetchone()
+            if existing:
+                pending_id = int(existing["id"])
+                await db.execute(
+                    """UPDATE pending_purchases
+                       SET plan_key = ?, discount_code = ?, shortage_amount = ?,
+                           checkout_token = ?, expires_at = ?, updated_at = CURRENT_TIMESTAMP
+                       WHERE id = ?""",
+                    (str(plan_key), code, shortage, token, expires_at, pending_id),
+                )
+            else:
+                cursor = await db.execute(
+                    """INSERT INTO pending_purchases
+                       (user_id, plan_key, discount_code, shortage_amount, checkout_token, expires_at)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (int(user_id), str(plan_key), code, shortage, token, expires_at),
+                )
+                pending_id = int(cursor.lastrowid)
+            await db.commit()
+            cursor = await db.execute(
+                "SELECT * FROM pending_purchases WHERE id = ?", (pending_id,)
+            )
+            row = await cursor.fetchone()
+            return dict(row) if row else {}
+        except Exception:
+            await db.rollback()
+            raise
+
+
+async def get_pending_purchase(user_id: int, now_ts: int | None = None) -> dict | None:
+    now = int(now_ts if now_ts is not None else time.time())
+    async with aiosqlite.connect(DB_NAME) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            "SELECT * FROM pending_purchases WHERE user_id = ?", (int(user_id),)
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        if int(row["expires_at"] or 0) <= now:
+            await db.execute("DELETE FROM pending_purchases WHERE id = ?", (int(row["id"]),))
+            await db.commit()
+            return None
+        return dict(row)
+
+
+async def get_pending_purchase_by_id(pending_id: int, user_id: int | None = None,
+                                     now_ts: int | None = None) -> dict | None:
+    now = int(now_ts if now_ts is not None else time.time())
+    async with aiosqlite.connect(DB_NAME) as db:
+        db.row_factory = aiosqlite.Row
+        if user_id is None:
+            cursor = await db.execute(
+                "SELECT * FROM pending_purchases WHERE id = ?", (int(pending_id),)
+            )
+        else:
+            cursor = await db.execute(
+                "SELECT * FROM pending_purchases WHERE id = ? AND user_id = ?",
+                (int(pending_id), int(user_id)),
+            )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        if int(row["expires_at"] or 0) <= now:
+            await db.execute("DELETE FROM pending_purchases WHERE id = ?", (int(row["id"]),))
+            await db.commit()
+            return None
+        return dict(row)
+
+
+async def update_pending_purchase(user_id: int, *,
+                                  plan_key: str | None = None,
+                                  discount_code: str | None = None,
+                                  set_discount_code: bool = False,
+                                  shortage_amount: int | None = None,
+                                  checkout_token: str | None = None,
+                                  set_checkout_token: bool = False,
+                                  refresh_expiry: bool = False,
+                                  now_ts: int | None = None,
+                                  ttl_seconds: int | None = None) -> dict | None:
+    """به‌روزرسانی انتخابی خرید معلق (بدون حذف ردیف در صورت نبودن)."""
+    fields: list[str] = []
+    params: list = []
+    if plan_key is not None:
+        fields.append("plan_key = ?")
+        params.append(str(plan_key))
+    if set_discount_code:
+        code = str(discount_code).strip() if discount_code else None
+        fields.append("discount_code = ?")
+        params.append(code or None)
+    if shortage_amount is not None:
+        fields.append("shortage_amount = ?")
+        params.append(max(0, int(shortage_amount)))
+    if set_checkout_token:
+        token = str(checkout_token).strip() if checkout_token else None
+        fields.append("checkout_token = ?")
+        params.append(token or None)
+    if refresh_expiry:
+        now = int(now_ts if now_ts is not None else time.time())
+        fields.append("expires_at = ?")
+        params.append(now + _pending_ttl_seconds(ttl_seconds))
+    if not fields:
+        return await get_pending_purchase(user_id, now_ts=now_ts)
+    fields.append("updated_at = CURRENT_TIMESTAMP")
+    params.append(int(user_id))
+    async with aiosqlite.connect(DB_NAME) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            f"UPDATE pending_purchases SET {', '.join(fields)} WHERE user_id = ?",
+            params,
+        )
+        await db.commit()
+        if cursor.rowcount == 0:
+            return None
+        cursor = await db.execute(
+            "SELECT * FROM pending_purchases WHERE user_id = ?", (int(user_id),)
+        )
+        row = await cursor.fetchone()
+        return dict(row) if row else None
+
+
+async def clear_pending_purchase(user_id: int) -> None:
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute("DELETE FROM pending_purchases WHERE user_id = ?", (int(user_id),))
+        await db.commit()
+
+
+async def purge_expired_pending_purchases(now_ts: int | None = None) -> int:
+    now = int(now_ts if now_ts is not None else time.time())
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute(
+            "DELETE FROM pending_purchases WHERE expires_at <= ?", (now,)
+        )
+        await db.commit()
+        return cursor.rowcount
 
 
 async def update_transaction_status(tx_id: int, status: str, amount: int = None):
