@@ -115,7 +115,7 @@ Then open <http://127.0.0.1:8080/admin/> and create the admin account. In its **
 
 ## 🌐 Go live
 
-On an Ubuntu server, one script gives each bot its own user, service and daily backup:
+On an Ubuntu server, one script gives each bot its own user, service and a backup every 3 hours:
 
 ```bash
 sudo ./deploy/add-bot.sh myshop 8081          # then fill in /opt/bots/myshop/.env
@@ -129,6 +129,8 @@ sudo ./deploy/mini-app-https.sh myshop <server-ip>
 ```
 
 Put the address it prints in `WEBAPP_URL` and restart the bot. The admin panel is not opened to the internet; you reach it through an SSH tunnel.
+
+To also get each backup in Telegram, make a second bot, press Start in it, and set `BACKUP_BOT_TOKEN` and `BACKUP_CHAT_ID`.
 
 | Day to day | What it does |
 |---|---|

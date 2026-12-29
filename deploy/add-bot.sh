@@ -135,8 +135,9 @@ UNIT
 
 cat > "/etc/systemd/system/$BACKUP_SERVICE" <<UNIT
 [Unit]
-Description=Daily backup for VPN Bot $NAME
-After=local-fs.target
+Description=Backup for VPN Bot $NAME
+After=local-fs.target network-online.target
+Wants=network-online.target
 
 [Service]
 Type=oneshot
@@ -166,11 +167,10 @@ UNIT
 
 cat > "/etc/systemd/system/$BACKUP_TIMER" <<UNIT
 [Unit]
-Description=Schedule daily backup for VPN Bot $NAME
+Description=Schedule backups every 3 hours for VPN Bot $NAME
 
 [Timer]
-OnCalendar=*-*-* 03:30:00
-RandomizedDelaySec=15m
+OnCalendar=*-*-* 00/3:00:00
 Persistent=true
 Unit=$BACKUP_SERVICE
 
@@ -190,7 +190,7 @@ Bot '$NAME' created (not started yet):
   directory : $BOT_DIR
   service   : $SERVICE (enabled at boot)
   web port  : 127.0.0.1:$PORT
-  backups   : $BOT_DIR/backups (timer $BACKUP_TIMER, daily 03:30, keep 14 days)
+  backups   : $BOT_DIR/backups (timer $BACKUP_TIMER, every 3 hours, keep 14 days)
   control   : sudo ${NAME}-ctl status|logs|start|restart|health|backup|update|rollback
 
 Next steps:

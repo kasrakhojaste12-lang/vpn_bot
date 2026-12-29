@@ -27,7 +27,7 @@ system user, Python virtualenv, `.env`, SQLite DB, logs/backups and systemd unit
 | Backups | `/opt/bots/bot1-store/backups` (mode `700`, archives `600`) |
 | Local web/admin | `http://127.0.0.1:8081/admin/` (localhost only) |
 | systemd service | `vpnbot-bot1-store.service` (enabled at boot, Restart=always) |
-| Backup timer | `bot1-store-backup.timer` / `bot1-store-backup.service` (daily 03:30, keep 14 days) |
+| Backup timer | `bot1-store-backup.timer` / `bot1-store-backup.service` (every 3 hours, keep 14 days) |
 | Control command | `sudo bot1-store-ctl ...` |
 | Reserved for bot #2 | user/dir `bot2`, port `8082` |
 
@@ -115,7 +115,7 @@ Verify your database backup before upgrading; rolling back code does not roll ba
 The old commit is recorded in `/opt/bots/bot1-store/.rollback_commit`.
 
 Logs are in journald (`journalctl -u vpnbot-bot1-store -f`); journald handles rotation.
-Backups are created by `bot1-store-backup.timer` daily at 03:30 Asia/Tehran and rotated
+Backups are created by `bot1-store-backup.timer` every 3 hours (00:00, 03:00, …) and rotated
 to keep 14 days. Each archive contains a consistent SQLite snapshot (`sqlite3 .backup`)
 and a copy of `.env` (all permission `600`). Copy them off-server with:
 
@@ -124,6 +124,17 @@ and a copy of `.env` (all permission `600`). Copy them off-server with:
 ssh deploy@<SERVER_IP> "sudo ls -lh /opt/bots/bot1-store/backups"
 # download one archive
 ssh deploy@<SERVER_IP> "sudo cat /opt/bots/bot1-store/backups/bot1-store-YYYYMMDD-HHMMSS.tar.gz" > bot1-store-backup.tar.gz
+```
+
+**A copy in Telegram.** Make a second bot with BotFather, press Start in it, then set
+`BACKUP_BOT_TOKEN` and `BACKUP_CHAT_ID` (your numeric ID) in `.env`. Every backup then also
+sends the database as `<bot>-<date>.db.gz`. `.env` is never sent, so keep your own copy of it.
+The file holds customer data: don't forward it. If sending fails, the server copy is still kept and
+`journalctl -u bot1-store-backup` shows why. To restore one, stop the service, then:
+
+```bash
+gunzip bot1-store-YYYYMMDD-HHMMSS.db.gz
+sudo install -m 640 -o bot1-store -g bot1-store bot1-store-YYYYMMDD-HHMMSS.db /opt/bots/bot1-store/data/vpnbot.db
 ```
 
 Restore example (stop service first):
