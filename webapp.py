@@ -7,17 +7,22 @@
   (هیچ کاربری نمی‌تواند با تغییر user_id در درخواست، جای دیگری را بگیرد)
 - منطق مالی از services.py استفاده می‌کند تا با ربات یکسان باشد
 """
+import asyncio
+import base64
 import hashlib
 import hmac
 import json
 import logging
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, unquote
 
 from aiogram import Bot
-from aiohttp import web
+from aiogram.exceptions import TelegramAPIError
+from aiohttp import ClientError, ClientSession, ClientTimeout, web
 
+import client_apps
 import config
 import custom_volume
 import database as db
@@ -26,6 +31,7 @@ import instant_delivery
 import membership
 import provisioning
 import services
+import trial
 from pasarguard import PasarGuardError, PasarGuardNotFound
 from service_notifications import _evaluate_service_state
 from admin_panel.routes import admin_middleware, register_admin_routes
@@ -39,6 +45,11 @@ from config import (
 STATIC_DIR = Path(__file__).parent / "webapp"
 MAX_INIT_DATA_AGE = 24 * 3600          # initData بیشتر از ۲۴ ساعت معتبر نیست
 MAX_RECEIPT_BYTES = 8 * 1024 * 1024    # حداکثر حجم فیش
+# سفارش‌های پرداخت‌شده‌ای که هنوز تحویل نشده‌اند
+TEHRAN = timezone(timedelta(hours=3, minutes=30))
+MAX_SERVICE_NAME = 30
+PHOTO_ORIGIN = "https://t.me/"
+PREPARING = ("awaiting_delivery", "approved", "failed", "delivering", "delivery_uncertain")
 
 
 # ===================== احراز هویت تلگرام =====================
@@ -132,7 +143,8 @@ async def read_json(request: web.Request) -> dict:
 # ===================== صفحه اصلی =====================
 
 async def index(request: web.Request):
-    return web.FileResponse(STATIC_DIR / "index.html")
+    # no-cache: نسخهٔ تازه بلافاصله دیده شود، نه نسخه‌ای که گوشی نگه داشته است
+    return web.FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 # ===================== API کاربر =====================
@@ -156,13 +168,54 @@ async def api_me(request: web.Request):
     })
 
 
+async def api_account(request: web.Request):
+    uid, tg_user = request["tg_id"], request["tg_user"]
+    user = await db.get_user(uid)
+    orders, spent = await db.get_purchase_totals(uid)
+    return web.json_response({
+        "id": uid,
+        "name": f"{tg_user.get('first_name', '')} {tg_user.get('last_name', '')}".strip(),
+        "username": tg_user.get("username", ""),
+        "joined": user["created_at"][:16],
+        "orders": orders,
+        "spent": spent,
+        "invite_count": user["invite_count"],
+        "referral_target": REFERRAL_BONUS_COUNT,
+    })
+
+
+async def api_avatar(request: web.Request):
+    """عکس پروفایل. حریم خصوصی کاربر شاید آن را از ربات پنهان کند؛ آن وقت از آدرسی خوانده می‌شود
+    که تلگرام به خود مینی‌اپ می‌دهد. سرور آن را می‌گیرد، چون t.me بدون VPN باز نمی‌شود."""
+    bot: Bot = request.app["bot"]
+    headers = {"Cache-Control": "private, max-age=3600"}
+    try:
+        photo = (await bot.get_chat(request["tg_id"])).photo
+        if photo:
+            data = await bot.download_file((await bot.get_file(photo.big_file_id)).file_path)
+            return web.Response(body=data.getvalue(), content_type="image/jpeg", headers=headers)
+    except TelegramAPIError as error:
+        logging.warning("Profile photo was not read through the bot: %s", type(error).__name__)
+    url = str(request["tg_user"].get("photo_url") or "")
+    if url.startswith(PHOTO_ORIGIN):
+        try:
+            async with ClientSession(timeout=ClientTimeout(total=10)) as session, session.get(url) as response:
+                if response.status == 200 and response.content_type.startswith("image/"):
+                    return web.Response(body=await response.read(), content_type=response.content_type, headers=headers)
+        except (ClientError, asyncio.TimeoutError):
+            pass
+    logging.info("No profile photo to show (Telegram sent an address: %s)", bool(url))
+    return web.json_response({"error": "not_found"}, status=404)
+
+
 async def api_plans(request: web.Request):
     plans = await db.get_all_plans()
     items = [
         {"key": k, **v, "price_text": format_toman(v["price"])}
         for k, v in plans.items()
     ]
-    return web.json_response({"plans": items})
+    custom = await custom_volume.get_settings()
+    return web.json_response({"plans": items, "custom": custom if custom["enabled"] else None})
 
 
 async def api_services(request: web.Request):
@@ -186,14 +239,16 @@ async def api_services(request: web.Request):
         items.append({
             "id": row["transaction_id"], "kind": "paid", "username": username,
             "title": row["plan_title"] or row["plan_key"], "expires": row["expire_at"],
-            "renewable": is_renewable(row["plan_key"]),
+            "renewable": is_renewable(row["plan_key"]), "url": row["subscription_url"] or "",
         })
-    trial = await db.get_trial(uid)
-    if trial and trial["status"] == "active" and trial["delivered"]:
+    trial_row = await db.get_trial(uid)
+    if trial_row and trial_row["status"] == "active" and trial_row["delivered"]:
         items.append({
-            "id": None, "kind": "trial", "username": trial["panel_username"],
-            "title": "🎁 تست رایگان", "expires": trial["expire_at"], "renewable": False,
+            "id": None, "kind": "trial", "username": trial_row["panel_username"],
+            "title": "🎁 تست رایگان", "expires": trial_row["expire_at"], "renewable": False,
+            "url": trial_row["subscription_url"] or "",
         })
+    names = await db.get_service_names([item["username"] for item in items])
     client = None
     if items:
         try:
@@ -202,6 +257,7 @@ async def api_services(request: web.Request):
             pass
     now = int(time.time())
     for item in items:
+        item["name"] = names.get(item["username"], "")
         status = "expired" if 0 < (item["expires"] or 0) <= now else "unknown"
         if client:
             try:
@@ -213,9 +269,12 @@ async def api_services(request: web.Request):
                         status = "expired"
                     elif snap["is_exhausted"]:
                         status = "limited"
-                item["expires"] = snap["expire"]
+                item.update(expires=snap["expire"], used=snap["used"], total=snap["total"],
+                            online=provisioning.parse_panel_expire(account.get("online_at")))
+                item["url"] = client._absolute_url(str(account.get("subscription_url") or "")) or item["url"]
             except PasarGuardNotFound:
                 status = "deleted"
+                item["url"] = ""
             except PasarGuardError:
                 client = None  # avoid another timeout for every service during an outage
         item["status"] = status
@@ -224,6 +283,8 @@ async def api_services(request: web.Request):
         item["expiry_text"] = provisioning.format_expiry(item["expires"])
         if status in ("disabled", "deleted", "on_hold"):
             item["renewable"] = False
+        # پنل فقط روی سرویس فعال یا منقضی حجم و زمان اضافه می‌کند (provisioning._extend_account)
+        item["extendable"] = item["kind"] == "paid" and status in ("active", "expired")
     for tx in await db.get_user_purchases(uid):
         if tx["status"] == "delivered":
             plan = await db.get_order_plan(tx) or {}
@@ -232,7 +293,97 @@ async def api_services(request: web.Request):
                 "status": "delivered", "status_text": "تحویل دستی",
                 "renewable": is_renewable(tx["plan_key"]),
             })
-    return web.json_response({"services": items})
+    offer = await trial.get_settings()
+    if not offer["enabled"] or (trial_row and trial_row["delivered"]):
+        offer = None
+    return web.json_response({
+        "services": items,
+        "preparing": sum(tx["type"] == "purchase" and tx["status"] in PREPARING
+                         for tx in await db.get_user_transactions(uid)),
+        "trial": offer and {"bytes": offer["data_limit_bytes"], "hours": offer["duration_hours"]},
+    })
+
+
+async def _paid_usernames(uid: int) -> set[str]:
+    return {row["panel_username"] for row in await db.list_provisioned_services(uid)}
+
+
+async def _own_service(request: web.Request) -> tuple[str, dict]:
+    """نام سرویس در پنل، فقط اگر مال همین کاربر باشد"""
+    body = await read_json(request)
+    username = body.get("username")
+    owned = await _paid_usernames(request["tg_id"])
+    trial_row = await db.get_trial(request["tg_id"])
+    if trial_row and trial_row["status"] == "active" and trial_row["delivered"]:
+        owned.add(trial_row["panel_username"])
+    if not isinstance(username, str) or username not in owned:
+        raise web.HTTPNotFound(text=json.dumps({"error": "service_not_found"}), content_type="application/json")
+    return username, body
+
+
+def _panel_error():
+    return web.json_response({"error": "panel_unavailable"}, status=502)
+
+
+async def api_service_name(request: web.Request):
+    username, body = await _own_service(request)
+    name = " ".join(str(body.get("name") or "").split())
+    if len(name) > MAX_SERVICE_NAME:
+        return web.json_response({"error": "name_too_long"}, status=400)
+    await db.set_service_name(username, name)
+    return web.json_response({"ok": True})
+
+
+async def api_service_usage(request: web.Request):
+    username, _ = await _own_service(request)
+    now = datetime.now(TEHRAN)
+    start = (now - timedelta(days=6)).replace(hour=0, minute=0, second=0, microsecond=0)
+    try:
+        used = await (await provisioning.get_client()).get_daily_usage(username, start, now)
+    except PasarGuardError:
+        return _panel_error()
+    days = [(start + timedelta(days=i)).date().isoformat() for i in range(7)]
+    return web.json_response({"days": [{"date": day, "bytes": used.get(day, 0)} for day in days]})
+
+
+def _config_name(link: str) -> str:
+    if link.startswith("vmess://"):
+        try:
+            return str(json.loads(base64.b64decode(link[8:] + "=" * (-len(link[8:]) % 4)))["ps"])
+        except (ValueError, KeyError, TypeError):
+            return ""
+    return unquote(link.partition("#")[2])
+
+
+async def api_service_configs(request: web.Request):
+    username, _ = await _own_service(request)
+    try:
+        links = (await (await provisioning.get_client()).get_subscription_links(username))["config_links"]
+    except PasarGuardError:
+        return _panel_error()
+    return web.json_response({"configs": [{"name": _config_name(link), "link": link} for link in links]})
+
+
+async def api_service_new_link(request: web.Request):
+    """وقتی لینک دست کس دیگری افتاده است: لینک تازه می‌سازد و لینک قبلی از کار می‌افتد."""
+    username, _ = await _own_service(request)
+    async with provisioning.user_lock(request["tg_id"]):  # هم‌زمان با تمدید همین سرویس نباشد
+        try:
+            client = await provisioning.get_client()
+            account = await client.revoke_subscription(username)
+        except PasarGuardError:
+            return _panel_error()
+        await db.replace_subscription_url(
+            username, client._absolute_url(str(account.get("subscription_url") or "")))
+    return web.json_response({"ok": True})
+
+
+async def api_trial(request: web.Request):
+    result = await trial.request_trial(
+        request.app["bot"], request["tg_id"], request["tg_user"].get("first_name", ""))
+    if result["status"] != "success":
+        return web.json_response({"error": "trial_" + result["status"]}, status=409)
+    return web.json_response({"ok": True})
 
 
 async def api_transactions(request: web.Request):
@@ -246,6 +397,7 @@ async def api_transactions(request: web.Request):
             "status": t["status"],
             "amount_text": format_toman(t["amount"]) if t["type"] == "purchase" or t["amount"] else "—",
             "title": plan.get("title", "") if plan else "",
+            "discount_text": format_toman(t["discount_amount"]) if t["discount_amount"] else "",
             "created_at": t["created_at"][:16],
         })
     return web.json_response({"transactions": items})
@@ -283,6 +435,15 @@ async def _checkout_plan(uid: int, body: dict, renew: bool) -> dict:
             if not plan:
                 raise services.ServiceError("پلن یافت نشد.")
             return plan
+    if key == custom_volume.CUSTOM_PLAN_KEY:
+        settings = await custom_volume.get_settings()
+        if not settings["enabled"]:
+            raise services.ServiceError(await custom_volume.disabled_text())
+        volume = body.get("volume_gb")
+        plan = await custom_volume.plan_for_volume(volume, settings) if type(volume) is int else None
+        if not plan:
+            raise services.ServiceError(await custom_volume.out_of_range_text(settings))
+        return plan
     plan = await db.get_plan(key) if isinstance(key, str) else None
     if not plan:
         raise services.ServiceError("پلن یافت نشد.")
@@ -323,8 +484,10 @@ def _checkout_response(tx: dict, body: dict, path: str, *, duplicate: bool = Tru
             source = body.get("tx_id")
             matches = type(source) is int and source == tx.get("renewal_source_id") and not code
         else:
-            matches = (tx.get("renewal_source_id") is None and tx.get("renewal_username") is None
+            matches = (tx.get("renewal_source_id") is None and tx.get("renewal_username") == body.get("target")
                        and tx["plan_key"] == body.get("plan_key")
+                       and (tx["plan_key"] != custom_volume.CUSTOM_PLAN_KEY
+                            or tx["volume_gb"] == body.get("volume_gb"))
                        and discounts.normalize_code(tx.get("discount_code")) == code)
         if not matches:
             return web.json_response({"error": "invalid_intent"}, status=409)
@@ -361,13 +524,20 @@ async def api_checkout(request: web.Request):
         if renew:
             result = await services.renew_plan_detailed(old_tx_id=body["tx_id"], **args)
         else:
+            # target: نام سرویسی که حجم و زمان به آن اضافه شود، "" یعنی سرویس جدا، نبودنش یعنی قانون خود ربات
+            target = body.get("target")
+            if target is not None and target != "" and (
+                    not isinstance(target, str) or target not in await _paid_usernames(uid)):
+                raise services.ServiceError("سرویس یافت نشد.")
             raw_code = str(body.get("discount_code") or "").strip()
             if raw_code:
                 applied = await discounts.apply_discount(uid, raw_code, plan)
                 if not applied["ok"]:
                     raise services.DiscountError(applied["error"])
                 discount = applied["discount"]
-            result = await services.buy_plan_detailed(plan_key=plan["plan_key"], discount=discount, **args)
+            result = await services.buy_plan_detailed(
+                plan_key=plan["plan_key"], discount=discount, custom_volume_gb=plan.get("volume_gb"),
+                renewal_username=target, **args)
     except services.InsufficientBalance as exc:
         return web.json_response(
             {"error": "insufficient_balance", "balance_text": format_toman(exc.balance)}, status=402
@@ -434,10 +604,26 @@ async def api_referral(request: web.Request):
     })
 
 
+async def api_apps(request: web.Request):
+    return web.json_response({"apps": await client_apps.list_apps()})
+
+
+async def api_qr(request: web.Request):
+    """کد QR لینک اتصال؛ لینک در بدنه می‌آید تا در لاگ آدرس‌ها ثبت نشود."""
+    try:
+        url = (await request.json()).get("url")
+    except (ValueError, AttributeError):
+        url = None
+    if not isinstance(url, str) or len(url) > 1000 or not url.startswith(("https://", "http://")):
+        return web.json_response({"error": "bad_link"}, status=400)
+    return web.Response(body=await asyncio.to_thread(provisioning.make_qr_png, url), content_type="image/png",
+                        headers={"Cache-Control": "no-store"})
+
+
 async def api_support(request: web.Request):
     return web.json_response({
         "support": SUPPORT_USERNAME,
-        "channel": CHANNEL_LINK,
+        "channel": "" if CHANNEL_LINK == "@YourChannel" else CHANNEL_LINK,  # مقدار نمونهٔ config
         "tutorial": TUTORIAL_LINK,
     })
 
@@ -547,6 +733,15 @@ def create_app(bot: Bot) -> web.Application:
     app.router.add_get("/api/me", api_me)
     app.router.add_get("/api/plans", api_plans)
     app.router.add_get("/api/services", api_services)
+    app.router.add_get("/api/account", api_account)
+    app.router.add_get("/api/avatar", api_avatar)
+    app.router.add_post("/api/service/name", api_service_name)
+    app.router.add_post("/api/service/usage", api_service_usage)
+    app.router.add_post("/api/service/configs", api_service_configs)
+    app.router.add_post("/api/service/new-link", api_service_new_link)
+    app.router.add_post("/api/trial", api_trial)
+    app.router.add_get("/api/apps", api_apps)
+    app.router.add_post("/api/qr", api_qr)
     app.router.add_get("/api/transactions", api_transactions)
     app.router.add_post("/api/quote", api_quote)
     app.router.add_post("/api/order-status", api_checkout)

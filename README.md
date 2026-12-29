@@ -548,8 +548,9 @@ to generate the QR code image sent to customers with their subscription link.
   (10), max GB (500), price per GB (3500), duration days (30), validation, save (applies
   immediately without restart) and a live preview of the prompt and confirmation screen.
   All custom-volume texts are editable in the «متن‌ها» tab.
-- **Limitation:** the Mini App does not expose a custom-volume *purchase* screen yet; it
-  supports renewing existing custom-volume services at the current price.
+- The Mini App shop has a «حجم دلخواه» row (shown when the feature is enabled). It sends
+  `plan_key: "custom_volume"` and an integer `volume_gb` to `/api/quote` and `/api/buy`;
+  the range and the price are always taken from the server settings.
 
 ### Plan expiry (validity duration)
 - Plans have a **duration in days** field (`duration_days`; empty/0 = no expiry) in the
@@ -1090,6 +1091,8 @@ Endpoints/fields were checked in the official PasarGuard panel source and docs
 | `PUT /api/user/{username}/disabled` | `{"disabled": bool}` enable/disable |
 | `POST /api/user/{username}/reset` | reset used traffic |
 | `DELETE /api/user/{username}` | delete user |
+| `POST /api/user/{username}/revoke_sub` | new link and keys; the old ones stop working (Mini App «ساخت لینک جدید») |
+| `GET /api/user/{username}/usage` | traffic per day (Mini App 7-day chart) |
 | `GET <subscription_url>/raw` | raw config links (best-effort, unauthenticated) |
 
 Authentication uses `X-Api-Key: pg_key_...` (recommended by PasarGuard) or
@@ -1374,6 +1377,7 @@ vpn_bot/
 ├── discounts.py               # discount code validation/reservation policy helpers
 ├── broadcast.py               # rate-limited background broadcast queue worker + audience
 ├── webapp.py                   # aiohttp app: Mini App API + mounts admin panel
+├── client_apps.py              # VPN client apps and their download links
 ├── callback_data.py            # CallbackData factories (incl. DynamicMenuCallback)
 ├── middlewares.py, filters.py, states.py
 ├── admin_panel/
@@ -1391,6 +1395,12 @@ vpn_bot/
 │   │   trial_handlers.py, ...
 ├── keyboards/                  # existing keyboards (main_menu kept for compatibility)
 ├── webapp/index.html           # Telegram Mini App
+├── webapp/open.html            # opens a VPN app with the customer's connection link
+├── webapp/apps/                # client app logos recoloured to match (each belongs to its own project)
+├── webapp/card/                # digit font (OFL, licence alongside) and Saman logo for the blu card
+├── webapp/fonts/               # Vazirmatn subset (OFL, licence alongside)
+├── webapp/telegram-web-app.js  # official Telegram SDK (MIT), served locally because
+│                               # telegram.org is filtered in Iran
 ├── tests/
 │   ├── test_admin_panel.py     # API + simulated bot tests (unittest)
 │   ├── test_pasarguard.py      # PasarGuard client + provisioning + settings tests
@@ -1646,6 +1656,31 @@ vpn_bot/
   with `/api/buy` or `/api/renew`. An outdated quote requires a new confirmation.
   `POST /api/order-status` checks an unresolved key. `/api/abandon-order` prevents a late
   submission for an uncommitted key, but never cancels or refunds a committed order.
+- «سرویس‌ها» lists every service when the customer has more than one; each has its own page.
+  `POST /api/service/name|usage|configs|new-link` take `{username}` and answer 404 unless the
+  service belongs to the caller. Names are stored in `service_names`, never sent to the panel.
+- `POST /api/buy` accepts an optional `target`: a service's `username` adds the plan to that
+  service, `""` creates a separate one, and leaving it out keeps the bot's rule (extend the
+  latest service). The checkout asks whenever the customer has a service that can be extended.
+- `GET /api/account` and `GET /api/avatar` fill «حساب من». The server fetches the photo,
+  because Telegram's own photo addresses do not open in Iran without a VPN: first through the
+  bot, then (when privacy hides it from the bot) from the `photo_url` in the signed login data.
+- On phones the Mini App asks for full screen (Telegram 8.0+). `--top` and `--bottom` in
+  `index.html` keep content clear of Telegram's floating buttons. After replacing
+  `telegram-web-app.js`, raise the `?v=` number so phones do not keep the old file.
+- `GET /api/services` also returns `used`/`total` bytes (only when the panel answered), the
+  connection `url`, the number of orders still being prepared, and the free trial offer when
+  the user can still claim it. `POST /api/trial` claims it with the bot's own rules.
+- The wallet draws a blu bank card when `CARD_NUMBER` starts with blu's prefix (`62198618`
+  or `62198619`). Any other card gets the plain design, so customers never see a wrong bank.
+- `GET /api/apps` lists the client apps (edit them in `client_apps.py`) with official direct
+  download links per device. Links whose file name contains a version follow the newest
+  GitHub release (checked every 6 hours); if GitHub cannot be reached or a file is missing,
+  the last known version is used. `POST /api/qr` turns a connection link into a QR image.
+- «افزودن سرویس» opens `/static/open.html#<app>=<link>` in the phone's browser, which opens
+  the app's own import link (`happ://`, `v2rayng://`, …). Telegram cannot open those links
+  itself. The part after `#` is never sent to the server. To add an app, add it to
+  `client_apps.py` and, when it supports import links, to `open.html`.
 - Editing a code's percent affects future purchases only; already-paid orders keep their
   stored `discount_code`/`discount_amount`/`original_amount`. Deleting a code deletes its
   redemption history (per-code user list), but order records keep the discount fields.

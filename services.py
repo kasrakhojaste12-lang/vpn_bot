@@ -120,7 +120,7 @@ async def buy_plan_detailed(bot: Bot, telegram_id: int, plan_key: str,
         result = await db.complete_discounted_purchase(
             telegram_id, plan_key, original_price, redemption_id, int(time.time()),
             idempotency_key=idempotency_key, expected_amount=expected_amount,
-            expected_plan=expected_plan or plan,
+            expected_plan=expected_plan or plan, renewal_username=renewal_username,
         )
         if not result.get("ok"):
             err = result.get("error") or "invalid_redemption"

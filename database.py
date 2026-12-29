@@ -260,6 +260,14 @@ async def init_db():
             "ON service_notifications(user_id)"
         )
 
+        # ---------- نامی که مشتری در Mini App روی سرویسش می‌گذارد ----------
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS service_names (
+                panel_username TEXT PRIMARY KEY,
+                name           TEXT NOT NULL
+            )
+        """)
+
         # ---------- تست رایگان (Trial) ----------
         await db.execute("""
             CREATE TABLE IF NOT EXISTS trials (
@@ -2181,6 +2189,43 @@ async def list_provisioned_services(user_id: int) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+async def get_service_names(usernames: list[str]) -> dict[str, str]:
+    marks = ",".join("?" * len(usernames))
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute(
+            f"SELECT panel_username, name FROM service_names WHERE panel_username IN ({marks})", usernames)
+        return dict(await cursor.fetchall())
+
+
+async def set_service_name(panel_username: str, name: str) -> None:
+    """نام خالی یعنی برگشت به عنوان پلن"""
+    async with aiosqlite.connect(DB_NAME) as db:
+        if name:
+            await db.execute("INSERT OR REPLACE INTO service_names VALUES (?, ?)", (panel_username, name))
+        else:
+            await db.execute("DELETE FROM service_names WHERE panel_username = ?", (panel_username,))
+        await db.commit()
+
+
+async def replace_subscription_url(panel_username: str, url: str) -> None:
+    """لینک و کانفیگ‌های ذخیره‌شده بعد از ساخت لینک جدید دیگر کار نمی‌کنند"""
+    async with aiosqlite.connect(DB_NAME) as db:
+        for table in ("provisioned_services", "trials"):
+            await db.execute(
+                f"UPDATE {table} SET subscription_url = ?, config_links = NULL WHERE panel_username = ?",
+                (url, panel_username))
+        await db.commit()
+
+
+async def get_purchase_totals(user_id: int) -> tuple[int, int]:
+    """تعداد و مبلغ خریدهای تحویل‌شده"""
+    async with aiosqlite.connect(DB_NAME) as db:
+        cursor = await db.execute(
+            """SELECT COUNT(*), COALESCE(SUM(amount), 0) FROM transactions
+               WHERE user_id = ? AND type = 'purchase' AND status IN ('delivered', 'provisioned')""", (user_id,))
+        return tuple(await cursor.fetchone())
+
+
 async def pending_panel_write(user_id: int, tx_id: int) -> dict | None:
     """An older interrupted write must be reconciled before changing its target."""
     async with aiosqlite.connect(DB_NAME) as db:
@@ -4050,7 +4095,8 @@ async def complete_discounted_purchase(user_id: int, plan_key: str,
                                        reservation_ttl_seconds: int = DISCOUNT_RESERVATION_TTL,
                                        idempotency_key: str | None = None,
                                        expected_amount: int | None = None,
-                                       expected_plan: dict | None = None) -> dict:
+                                       expected_plan: dict | None = None,
+                                       renewal_username: str | None = None) -> dict:
     """ثبت اتمیک سفارش خرید با کد تخفیف + رزرو مبلغ (هولد).
 
     بررسی اعتبار رزرو/کد، بررسی موجودی قابل‌استفاده (با احتساب هولدهای فعال)،
@@ -4148,10 +4194,10 @@ async def complete_discounted_purchase(user_id: int, plan_key: str,
                 """INSERT INTO transactions
                    (user_id, amount, type, status, plan_key,
                     original_amount, discount_code, discount_amount, payment_state, payment_method,
-                    idempotency_key, plan_snapshot, plan_type, volume_gb, price_per_gb)
-                   VALUES (?, ?, 'purchase', 'awaiting_delivery', ?, ?, ?, ?, 'held', 'wallet', ?, ?, ?, ?, ?)""",
+                    idempotency_key, plan_snapshot, renewal_username, plan_type, volume_gb, price_per_gb)
+                   VALUES (?, ?, 'purchase', 'awaiting_delivery', ?, ?, ?, ?, 'held', 'wallet', ?, ?, ?, ?, ?, ?)""",
                 (user_id, final_amount, plan_key, original, code["code"],
-                 discount_amount, idem_key, snapshot, plan_type, volume_gb, price_per_gb),
+                 discount_amount, idem_key, snapshot, renewal_username, plan_type, volume_gb, price_per_gb),
             )
             tx_id = cursor.lastrowid
             cursor = await db.execute(

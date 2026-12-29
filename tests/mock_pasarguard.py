@@ -127,6 +127,8 @@ class MockPasarguardServer:
         r.add_put("/api/user/{username}", self._modify_user)
         r.add_put("/api/user/{username}/disabled", self._set_disabled)
         r.add_post("/api/user/{username}/reset", self._reset_user)
+        r.add_post("/api/user/{username}/revoke_sub", self._revoke_sub)
+        r.add_get("/api/user/{username}/usage", self._usage)
         r.add_delete("/api/user/{username}", self._delete_user)
         r.add_get("/sub/{token}", self._sub_page)
         r.add_get("/sub/{token}/raw", self._sub_raw)
@@ -219,7 +221,7 @@ class MockPasarguardServer:
             "note": user.get("note") or "",
             "subscription_url": sub_url,
             "created_at": user["created_at"],
-            "online_at": None,
+            "online_at": user.get("online_at"),
         }
 
     # ---------- auth ----------
@@ -463,6 +465,26 @@ class MockPasarguardServer:
             return web.json_response({"detail": "User not found"}, status=404)
         del self.state.users[username]
         return web.Response(status=204)
+
+    async def _revoke_sub(self, request: web.Request) -> web.Response:
+        if not self._authorized(request):
+            return self._unauthorized()
+        user = self.state.users.get(request.match_info["username"])
+        if not user:
+            return web.json_response({"detail": "User not found"}, status=404)
+        user["sub_token"] += "new"
+        return web.json_response(self._user_public(user))
+
+    async def _usage(self, request: web.Request) -> web.Response:
+        # Same shape as PasarGuard's UserUsageStatsList: {"-1": [{period_start, total_traffic}]}
+        if not self._authorized(request):
+            return self._unauthorized()
+        user = self.state.users.get(request.match_info["username"])
+        if not user:
+            return web.json_response({"detail": "User not found"}, status=404)
+        q = request.query
+        return web.json_response({"period": q["period"], "start": q["start"], "end": q["end"],
+                                  "stats": {"-1": user.get("usage", [])}})
 
     # ---------- subscription ----------
     def _find_by_sub_token(self, token: str) -> dict | None:

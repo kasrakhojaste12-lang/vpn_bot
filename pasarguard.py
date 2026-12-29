@@ -28,6 +28,7 @@ import json
 import logging
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from urllib.parse import quote
 
 import aiohttp
@@ -491,6 +492,24 @@ class PasarGuardClient:
         safe = quote(str(username), safe="")
         data = await self._request("POST", f"/api/user/{safe}/reset")
         return data if isinstance(data, dict) else {}
+
+    async def revoke_subscription(self, username: str) -> dict:
+        """لینک و کلیدهای تازه می‌سازد؛ لینک و کانفیگ‌های قبلی از کار می‌افتند."""
+        safe = quote(str(username), safe="")
+        data = await self._request("POST", f"/api/user/{safe}/revoke_sub")
+        return data if isinstance(data, dict) else {}
+
+    async def get_daily_usage(self, username: str, start: datetime, end: datetime) -> dict[str, int]:
+        """مصرف هر روز به بایت، با کلید تاریخ در منطقهٔ زمانی start"""
+        safe = quote(str(username), safe="")
+        data = await self._request("GET", f"/api/user/{safe}/usage", params={
+            "period": "day", "start": start.isoformat(), "end": end.isoformat()})
+        days: dict[str, int] = {}
+        for rows in ((data or {}).get("stats") or {}).values():
+            for row in rows:
+                day = datetime.fromisoformat(row["period_start"]).astimezone(start.tzinfo).date().isoformat()
+                days[day] = days.get(day, 0) + int(row["total_traffic"])
+        return days
 
     async def set_disabled(self, username: str, disabled: bool) -> dict:
         safe = quote(str(username), safe="")

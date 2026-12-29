@@ -10,7 +10,7 @@ const storage = {
   getItem: key => store.get(key), setItem: (key, value) => store.set(key, value), removeItem: key => store.delete(key),
 };
 const requests = [], alerts = [], confirms = [];
-let paid = null, loseReply = true, failRefresh = false;
+let cardNumber, services = [{id: 123, renewable: true}], paid = null, loseReply = true, failRefresh = false;
 async function fetch(url, opts) {
   const body = opts.body && JSON.parse(opts.body);
   requests.push({url, body});
@@ -18,13 +18,16 @@ async function fetch(url, opts) {
   switch (url) {
     case '/api/me':
       if (failRefresh) throw Error('refresh failed');
-      return ok({id: 77, balance_text: '100'});
-    case '/api/plans': return ok({plans: []});
+      return ok({id: 77, first_name: 'test', balance: 1000});
+    case '/api/plans': return ok({plans: [{key: 'vol', title: '30 گیگ', price: 200, volume_gb: 30, duration_days: 30}], custom: null});
+    case '/api/payment-info': return ok({card_number: cardNumber, card_holder: 'test'});
+    case '/api/transactions': return ok({transactions: []});
     case '/api/support': return ok({support: 'support'});
-    case '/api/services': return ok({services: [{id: 123, renewable: true}]});
-    case '/api/quote': return ok({expected_plan: {title: 'test'}, expected_amount: 200, amount_text: '200'});
+    case '/api/services': return ok({services});
+    case '/api/quote': return ok({expected_plan: {title: 'test', price: 200}, expected_amount: 200});
     case '/api/order-status': return ok(paid || {ok: false});
     case '/api/abandon-order': return ok({ok: false, abandoned: true});
+    case '/api/buy': return ok({ok: true, tx_id: 200, idempotency_key: body.idempotency_key, uid: 77, status: 'provisioned'});
     case '/api/renew':
       if (loseReply) throw Error('lost response');
       failRefresh = true;
@@ -36,8 +39,17 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 async function start(localStorage = storage) {
   const els = {};
   const element = key => els[key] ||= {
-    dataset: {renew: '123', go: 'services'}, classList: {toggle(){},add(){},remove(){}},
-    addEventListener(type, cb) { this['on'+type] = cb; }, querySelectorAll: () => [],
+    dataset: {renew: '123', go: 'services'}, classList: {toggle(name, on) { this[name] = on; },add(){},remove(){}},
+    addEventListener(type, cb) { this['on'+type] = cb; }, querySelectorAll: () => [], focus(){},
+    // The checkout sheet: answer it with the next queued choice, by default «پرداخت».
+    showModal() {
+      this.open = true;
+      queueMicrotask(() => {
+        if (!this.innerHTML.includes('id="pay"')) return;
+        if (confirms.shift() ?? true) element('pay').onclick(); else this.close();
+      });
+    },
+    close() { this.open = false; this.onclose(); },
   };
   const document = {getElementById: element, querySelector: element, addEventListener(){},
     querySelectorAll: key => [element(key)]};
@@ -48,7 +60,7 @@ async function start(localStorage = storage) {
   await tick();
   element('nav [data-go]').onclick();
   await tick();
-  return {renew: element('[data-renew]'), retry: element('retry-checkout')};
+  return {renew: element('[data-renew]'), retry: element('retry-checkout'), nav: element('nav [data-go]'), buy: element('buy-btn'), plans: element('plans'), radios: element('#plans [name=plan]'), card: element('card-copy')};
 }
 (async () => {
   const attempts = () => requests.filter(r => r.url === '/api/renew');
@@ -84,4 +96,25 @@ async function start(localStorage = storage) {
   page.renew.onclick(); await tick();
   assert.match(alerts.at(-1), /ذخیره‌سازی مرورگر/);
   assert.equal(attempts().length, 4);
+  // Only a blu card may look like one: a wrong bank on the card would mislead the payer.
+  for (const [number, blu] of [['6219-8619-1234-5678', true], ['6219861812345678', true], ['6219-8612-1234-5678', false], ['6037-9912-3456-7890', false]]) {
+    cardNumber = number; failRefresh = false;
+    page = await start();
+    page.nav.dataset.go = 'wallet';
+    page.nav.onclick(); await tick();
+    assert.equal(page.card.classList.blu, blu, number);
+  }
+  // A purchase names the service it is for: the latest one that can grow, else a new one.
+  const service = (username, status) => ({id: 1, kind: 'paid', username, title: username, status, extendable: status === 'active'});
+  for (const [list, target] of [[[], undefined], [[service('a', 'active'), service('b', 'active')], 'a'],
+    [[service('a', 'limited'), service('b', 'active')], ''], [[service('a', 'limited')], undefined]]) {
+    services = list; failRefresh = false;
+    page = await start();
+    page.nav.dataset.go = 'buy'; Object.assign(page.radios, {value: 'vol', checked: true, closest: () => page.radios});
+    page.nav.onclick(); await tick();
+    assert.match(page.plans.innerHTML, /۳۰ گیگابایت/); assert.doesNotMatch(page.plans.innerHTML, /گیگ(?!ابایت)/); // the size is not said twice
+    await page.buy.onclick(); await tick();
+    assert.equal(requests.findLast(r => r.url === '/api/buy').body.target, target, JSON.stringify(list));
+    assert.equal(store.size, 0);
+  }
 })().catch(err => {console.error(err); process.exitCode = 1;});

@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>افزودن سرویس</title>
+<style>
+  @font-face { font-family: Vazirmatn; font-weight: 100 900; font-display: swap; src: url(/static/fonts/vazirmatn.woff2) format("woff2"); }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 28px; text-align: center; color: #eef5ff;
+    background: radial-gradient(130% 460px at 50% 150px, #113063, #081530 62%, #050c1d) no-repeat #050c1d; font: 400 16px/1.8 Vazirmatn, Tahoma, sans-serif;
+  }
+  main { width: 100%; max-width: 380px; }
+  h1 { margin: 0; font-size: 22px; line-height: 1.5; }
+  p { margin: 8px 0 0; color: #9db2d1; }
+  .btn {
+    display: block; width: 100%; min-height: 54px; margin-top: 16px; padding: 12px 18px; border: 0; border-radius: 27px; font: inherit; font-weight: 700; line-height: 1.8;
+    cursor: pointer; text-decoration: none; color: #041326; background: linear-gradient(#9bdcff, #3b9dff);
+  }
+  .btn.quiet { color: #eef5ff; background: rgb(140 180 240 / .16); }
+  :focus-visible { outline: 2px solid #8fd6ff; outline-offset: 3px; }
+  [hidden] { display: none; }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title">این لینک کامل نیست</h1>
+  <p id="text">به فروشگاه برگردید و دوباره «افزودن سرویس» را بزنید.</p>
+  <a class="btn" id="open" hidden></a>
+  <button class="btn quiet" id="copy" type="button" hidden>کپی لینک اتصال</button>
+  <p id="done" role="status"></p>
+</main>
+<script>
+  // مرورگر این صفحه را با ‎#برنامه=لینک‎ باز می‌کند. قالب‌ها از کد یا مستندات خود برنامه‌ها گرفته شده‌اند.
+  const APPS = {
+    happ: ["Happ", u => "happ://add/" + u],
+    incy: ["INCY", u => "incy://import/" + u],
+    v2rayng: ["v2rayNG", u => "v2rayng://install-config?url=" + encodeURIComponent(u)],
+    hiddify: ["Hiddify", u => "hiddify://import/" + u],
+    throne: ["Throne", u => "throne://addsub/" + encodeURIComponent(btoa(u))],
+    streisand: ["Streisand", u => "streisand://import/" + u],
+    karing: ["Karing", u => "karing://install-config?url=" + encodeURIComponent(u)],
+  };
+  const $ = id => document.getElementById(id);
+  const [id, link] = location.hash.slice(1).split("=");
+  let url;
+  try { url = new URL(decodeURIComponent(link)); } catch (_) {}
+  if (Object.hasOwn(APPS, id) && /^https?:$/.test(url?.protocol)) {
+    const [name, build] = APPS[id];
+    $("title").textContent = `افزودن سرویس به ${name}`;
+    $("text").textContent = "اگر برنامه باز نشد، اول آن را نصب کنید. لینک را هم می‌توانید کپی کنید و خودتان در برنامه وارد کنید.";
+    $("open").textContent = `باز کردن ${name}`;
+    $("open").href = build(url.href);
+    $("open").hidden = $("copy").hidden = false;
+    $("copy").onclick = async () => {
+      try { await navigator.clipboard.writeText(url.href); $("done").textContent = "لینک کپی شد."; }
+      catch (_) { window.prompt("لینک را کپی کنید:", url.href); }
+    };
+  }
+</script>
+</body>
+</html>

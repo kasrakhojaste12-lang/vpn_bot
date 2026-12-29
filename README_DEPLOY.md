@@ -83,6 +83,15 @@ running. (On Windows PowerShell/CMD the same `ssh` command works.) When a domain
 available later, install Caddy/Nginx + Let's Encrypt, allow 80/443 in UFW, proxy to
 `127.0.0.1:8081`, and set `WEBAPP_URL=https://your-domain/` in `.env`.
 
+### Mini App without a domain
+
+`sudo ./mini-app-https.sh <bot-name> <public-ipv4> [port]` (in `deploy/`) gives the Mini App
+the address `https://<ip-with-dashes>.sslip.io:8443/` with a Let's Encrypt certificate. It
+does not use ports 80/443, so it can run beside other sites. Only `/`, `/static/` and `/api/`
+are public; the admin panel still needs the SSH tunnel. The certificate renews by itself
+(`<bot-name>-https-cert.timer`); the site is `<bot-name>-https.service`. The name depends on
+the free sslip.io service, so move to an own domain if that ever stops working.
+
 ## 3. Daily operations
 
 ```bash
