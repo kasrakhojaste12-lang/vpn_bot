@@ -96,8 +96,18 @@ class BackgroundTests(ServiceNotificationTestBase):
     async def test_partial_trial_reset_failure_prevents_delivery(self):
         bot = FakeBot()
         await self.make_trial(503, total_bytes=GB, used_bytes=GB, expire_ts=int(time.time()))
+        old_name = "tg503_test"
+        self.state.users[old_name]["note"] = "free trial tg 503"
+        # شبیه‌سازی کرش پس از ساخت کاربر در پنل: رکورد تست نام واقعی را حفظ می‌کند
+        # ولی هنوز تحویل/فعال‌سازی کامل نشده است.
         async with aiosqlite.connect(db.DB_NAME) as conn:
-            await conn.execute('DELETE FROM trials WHERE telegram_id = 503')
+            await conn.execute(
+                """UPDATE trials SET panel_username = ?, status = 'failed', delivered = 0,
+                       subscription_url = NULL, config_links = NULL, panel_user_id = NULL,
+                       expire_at = NULL, provisioned_at = NULL
+                   WHERE telegram_id = 503""",
+                (old_name,),
+            )
             await conn.commit()
         with patch.object(pasarguard.PasarGuardClient, 'reset_usage',
                           side_effect=pasarguard.PasarGuardUnavailable('reset failed')):

@@ -58,9 +58,11 @@ to generate the QR code image sent to customers with their subscription link.
   admin Telegram message, the «تایید و ساخت کانفیگ» button in the web panel's
   **سفارش‌ها** tab, or the bot callback `approve_buy:<order_id>`), the bot talks to the
   **PasarGuard** panel API and:
-  1. creates a panel user named `tg<telegram_id>_<order_id>` (`data_limit` = plan volume
-     in bytes, `expire` = now + plan duration, selected group/inbounds), or extends the
-     customer's existing active panel user (see the extension rule below);
+  1. creates a panel user named `<base>_<counter>` (`base` = sanitized Telegram username,
+     or `tg<telegram_id>` fallback; `counter` starts at 1 and is checked in both DB and
+     panel) with `data_limit` = plan volume in bytes, `expire` = now + plan duration,
+     selected group/inbounds, or extends the customer's existing active panel user (see
+     the extension rule below); old-format usernames are never renamed;
   2. fetches the subscription URL and (best-effort) the raw config links from the panel;
   3. sends the customer a Telegram message with the subscription link, a **QR code**
      image (PNG generated with `qrcode`), volume, expiry and short usage instructions;
@@ -306,8 +308,10 @@ to generate the QR code image sent to customers with their subscription link.
     `admin_refund_done_text` with **buttons removed** (and the current callback message is
     edited too); races/double-taps show a clear error and remove the confirmation buttons.
 - **Panel user cleanup choice**: if the order had already created its own PasarGuard user
-  (`provisioned_services.action='create'` and `panel_username == tg<uid>_<txid>`), the
-  refund must verify that the account is disabled or absent before returning funds.
+  (`provisioned_services.action='create'` and the username is owned by this order in
+  `panel_username_reservations` or is legacy `tg<uid>_<txid>`, with no other active order
+  sharing it), the refund must verify that the account is disabled or absent before
+  returning funds.
   If cleanup cannot be verified, the order stays `refund_pending`; retry the refund
   when the panel is reachable. The bot refuses to disable shared accounts or refund an
   applied extension as if it were an unused order.
@@ -325,7 +329,7 @@ to generate the QR code image sent to customers with their subscription link.
 - A background loop (`service_notifications.notification_loop`, started in `main.py` every
   `SERVICE_NOTIFY_INTERVAL_MINUTES`, default **5** so the 5-hour trial ended message arrives
   promptly) checks every provisioned paid service **and every active trial service**
-  (`tg<telegram_id>_test`). Users are fetched **in pages** with
+  (current or legacy usernames recorded in the `trials` table). Users are fetched **in pages** with
   `GET /api/users?offset=&limit=` (batch size and inter-batch delay configurable,
   rate-limited), falling back to rate-limited per-user `GET /api/user/{username}` only if
   that endpoint is unavailable. Message sends are also sequentially rate-limited
@@ -342,7 +346,7 @@ to generate the QR code image sent to customers with their subscription link.
     panel status `limited`). Stored in `service_notifications.ended_sent`; old DBs get the
     column via migration and rows that already received the old expired/exhausted alerts are
     backfilled as sent. The message contains the real panel username via `{username}`
-    (e.g. `tg5186195433_test` / `5186195433_trialeco`), keeps the editable texts
+    (e.g. `kasra_test_2` / legacy `tg5186195433_test`), keeps the editable texts
     `service_notify_ended_trial_text` (default wording with «سرویس‌ تست») and
     `service_notify_ended_paid_text` (paid wording without mentioning a test service), and a
     single inline button «تمدید سرویس» (editable `btn_service_notify_ended_renew`) whose
@@ -397,7 +401,9 @@ to generate the QR code image sent to customers with their subscription link.
   دریافت کرده‌اید» message with the provision date. Failed attempts can be retried; a
   delivery failure after panel creation re-sends the stored link/QR on the next press
   without creating or modifying the panel user again.
-- Panel user: username `tg<telegram_id>_test`, data limit from settings (default **1 GB**),
+- Panel user: username `<base>_test_<counter>` (`base` = sanitized Telegram username or
+  `tg<telegram_id>` fallback, same normalization/reserved-name rules as paid services),
+  data limit from settings (default **1 GB**),
   expire set to **unix seconds** `now + duration` (default **5 hours**), status `active`,
   default group(s), and `hwid_limit` from settings (default **2**, `0` = not sent).
 - **PasarGuard API limitation (verified against official `app/models/user.py` and docs):**
@@ -1023,8 +1029,10 @@ purchase from wallet → order created + amount held (wallet_balance unchanged) 
                                                 │ re-acquires hold (or fails if balance insufficient)
                                                 └──────────────► approved → ...
 ```
-- **Panel user** for a new order: `tg<telegram_id>_<order_id>` (only `a-z0-9_`, valid
-  PasarGuard username). `data_limit` = plan volume in bytes, `expire` = approval time +
+- **Panel user** for a new order: `<base>_<counter>` (`base` = sanitized Telegram username
+  lowercased to `a-z0-9_`, truncated base-only to fit 128 chars, `tg<telegram_id>` fallback
+  when missing/short/reserved; `counter` 1..9999 checked in DB reservations and panel).
+  `data_limit` = plan volume in bytes, `expire` = approval time +
   `duration_days × 86400`, `group_ids` = configured groups, `status = active`,
   `data_limit_reset_strategy = no_reset`, short `note` with order/user id.
 - **Delivery** (shared with trials via `deliver_config_message`): the bot resolves
@@ -1068,8 +1076,9 @@ Panel changes for one customer run serially. The bot checks the live panel statu
     the new days are added on top of the remaining time; for an **expired** service the
     result is `now + duration` (starts from now).
 - Otherwise (no previous panel user, user deleted in the panel, or status is `disabled`,
-    `limited`, `on_hold`) a **new** panel user `tg<telegram_id>_<order_id>` is created with
-    the plan's volume and duration.
+    `limited`, `on_hold`) a **new** panel user `<base>_<counter>` is created with
+    the plan's volume and duration. Renewals/extension purchases always keep the existing
+    panel username, including legacy `tg<id>_<txid>` names.
 - The subscription link therefore stays the same for extended services; «سرویس‌های من»
   deduplicates by panel username and shows live remaining volume/expiry/status. To guard
   against an ambiguous network failure during an extension, the target volume/expiry is
@@ -1288,7 +1297,7 @@ Covers:
   on_hold/blocked/outage handling, legacy migration backfill)
   (`tests/test_service_notifications.py`, 14 tests).
 - free trial (`tests/test_trial.py`, 15 tests): atomic claim / concurrent double tap,
-  `tg<id>_test` creation payload (`data_limit=1GB`, `expire` unix seconds `+5h`,
+  `<base>_test_<counter>` creation payload (`data_limit=1GB`, `expire` unix seconds `+5h`,
   `hwid_limit=2`, group), QR + copyable `<code>` subscription-link delivery (shared
   function with paid configs), full URL resolution (absolute/relative/scheme-less domain),
   subscription URL HTTP open + raw vless/trojan import check, caption-too-long fallback,
@@ -1549,7 +1558,7 @@ vpn_bot/
   `service_notifications.py`: hold-before-delivery charging with idempotent finalize,
   new-user admin alerts, approval/rejection messages (Buy button + optional reason),
   periodic low-volume/near-expiry checks with once-per-threshold flags, and atomic
-  free-trial provisioning (`tg<id>_test`, QR/subscription delivery, redelivery-safe).
+  free-trial provisioning (`<base>_test_<counter>`, QR/subscription delivery, redelivery-safe).
 - `admin_panel/routes.py` + `admin_panel/static/admin.js`: wallet/refund/ledger API + tab,
   settings tab (new-user, service notifications, trial limits + trial users), charge
   approve/reject/receipt endpoints and order actions; all protected by session + CSRF.
@@ -1714,8 +1723,8 @@ vpn_bot/
   من» while active and in the **تنظیمات** trial list, but they are not counted as paid
   purchases/broadcast «active service» audience.
 - Changing trial settings affects future trials only; already-created trial users keep
-  their original data limit/duration/expiry. Use `tg<id>_test` in PasarGuard to identify
-  them manually if needed.
+  their original data limit/duration/expiry and their stored panel username (old
+  `tg<id>_test` or new `<base>_test_<counter>`).
 
 ### Auto-approve / refund limitations
 - **Receipt auto-approval is risky by design**: choosing `wallet_receipt` or `all` means

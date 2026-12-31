@@ -13,6 +13,7 @@ import time
 from datetime import datetime
 from config import DB_NAME, SUPPORT_USERNAME
 import config
+import panel_username as panel_naming
 
 _PLAN_JSON = """json_object('plan_key', plan_key, 'price', price, 'title', title,
                            'type', type, 'volume_gb', volume_gb, 'users', users,
@@ -289,6 +290,26 @@ async def init_db():
             )
         """)
 
+        # ---------- رزرو نام کاربری پنل (جلوگیری از تداخل هم‌زمان نام‌ها) ----------
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS panel_username_reservations (
+                username       TEXT PRIMARY KEY,
+                user_id        INTEGER NOT NULL,
+                transaction_id INTEGER,
+                kind           TEXT NOT NULL DEFAULT 'paid'
+                               CHECK (kind IN ('paid', 'trial')),
+                created_at     TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_panel_username_reservations_user "
+            "ON panel_username_reservations(user_id, kind)"
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_panel_username_reservations_tx "
+            "ON panel_username_reservations(transaction_id)"
+        )
+
         # ---------- کدهای تخفیف ----------
         await db.execute("""
             CREATE TABLE IF NOT EXISTS discount_codes (
@@ -530,6 +551,7 @@ async def init_db():
         await _migrate_command_menu_keys(db)
         await _migrate_flow_buttons(db)
         await _migrate_custom_volume_menu(db)
+        await _migrate_panel_username_reservations(db)
         if "trials" not in existing_tables:
             await _migrate_trial_menu_item(db)
         await db.commit()
@@ -960,6 +982,43 @@ async def _migrate_command_menu_keys(conn) -> None:
         conn.row_factory = previous_row_factory
 
 
+async def _migrate_panel_username_reservations(conn) -> None:
+    """Backfill reservations for existing paid/trial panel usernames once.
+
+    Existing names are never renamed or modified; the table only records ownership
+    so new services never pick a name that an old service already uses.
+    """
+    cursor = await conn.execute(
+        "SELECT value FROM app_settings WHERE key = 'migration_panel_username_reservations_v1'"
+    )
+    row = await cursor.fetchone()
+    if row and str(row[0]) == "1":
+        return
+    await conn.execute(
+        """INSERT OR IGNORE INTO panel_username_reservations
+           (username, user_id, transaction_id, kind, created_at)
+           SELECT panel_username, user_id, transaction_id, 'paid', created_at
+           FROM provisioned_services
+           WHERE TRIM(COALESCE(panel_username, '')) != ''
+             AND panel_username NOT LIKE 'pending:%'
+           ORDER BY CASE WHEN action = 'create' THEN 0 ELSE 1 END, id ASC"""
+    )
+    await conn.execute(
+        """INSERT OR IGNORE INTO panel_username_reservations
+           (username, user_id, transaction_id, kind, created_at)
+           SELECT panel_username, telegram_id, NULL, 'trial', created_at
+           FROM trials
+           WHERE TRIM(COALESCE(panel_username, '')) != ''
+             AND panel_username NOT LIKE 'pending:%'"""
+    )
+    await conn.execute(
+        """INSERT INTO app_settings (key, value, updated_at)
+           VALUES ('migration_panel_username_reservations_v1', '1', CURRENT_TIMESTAMP)
+           ON CONFLICT(key) DO UPDATE SET
+               value = excluded.value, updated_at = CURRENT_TIMESTAMP"""
+    )
+
+
 async def _migrate_trial_menu_item(conn) -> None:
     """افزودن گزینه داینامیک «دریافت تست» به منوی اصلی در صورت نبودن (idempotent)."""
     cursor = await conn.execute(
@@ -1056,6 +1115,29 @@ async def get_user(telegram_id: int) -> dict | None:
         )
         row = await cursor.fetchone()
         return dict(row) if row else None
+
+
+async def update_user_profile(telegram_id: int, username: str | None = None,
+                               first_name: str | None = None, *,
+                               update_username: bool = True,
+                               update_first_name: bool = False) -> None:
+    """Refresh the latest Telegram profile; ownership is always telegram_id."""
+    fields = []
+    params: list = []
+    if update_username:
+        fields.append("username = ?")
+        params.append(username)
+    if update_first_name:
+        fields.append("first_name = ?")
+        params.append(first_name)
+    if not fields:
+        return
+    params.append(int(telegram_id))
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute(
+            f"UPDATE users SET {', '.join(fields)} WHERE telegram_id = ?", params
+        )
+        await db.commit()
 
 
 async def update_balance(telegram_id: int, delta: int) -> int:
@@ -2278,8 +2360,8 @@ async def requeue_stale_approved_purchases(age_seconds: int, now_ts: int, *, bus
                 continue
             await db.execute(
                 """INSERT OR IGNORE INTO provisioned_services
-                   (transaction_id, user_id, panel_username) VALUES (?, ?, ?)""",
-                (tx_id, uid, f'tg{uid}_{tx_id}'),
+                   (transaction_id, user_id, panel_username) VALUES (?, ?, '')""",
+                (tx_id, uid),
             )
             await db.execute("UPDATE transactions SET status='failed' WHERE id=?", (tx_id,))
             await db.execute(
@@ -2480,8 +2562,98 @@ async def reset_service_notifications(panel_username: str) -> None:
 
 # ===================== سرویس تست رایگان (Trial) =====================
 
-def trial_panel_username(telegram_id: int) -> str:
-    return f"tg{int(telegram_id)}_test"
+async def claim_panel_username_candidate(username: str, user_id: int,
+                                         transaction_id: int | None = None,
+                                         kind: str = "paid") -> bool:
+    """Atomically reserve a candidate in DB if it is unused by DB and reservations."""
+    username = str(username or "").strip()
+    if not username:
+        return False
+    kind = "trial" if kind == "trial" else "paid"
+    uid = int(user_id)
+    tx_id = int(transaction_id) if transaction_id is not None else None
+    async with aiosqlite.connect(DB_NAME, isolation_level=None) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await db.execute(
+                "SELECT 1 FROM panel_username_reservations WHERE username = ? LIMIT 1",
+                (username,),
+            )
+            if await cursor.fetchone():
+                await db.rollback()
+                return False
+            if tx_id is not None:
+                cursor = await db.execute(
+                    """SELECT 1 FROM provisioned_services
+                       WHERE panel_username = ? AND transaction_id != ? LIMIT 1""",
+                    (username, tx_id),
+                )
+            else:
+                cursor = await db.execute(
+                    "SELECT 1 FROM provisioned_services WHERE panel_username = ? LIMIT 1",
+                    (username,),
+                )
+            if await cursor.fetchone():
+                await db.rollback()
+                return False
+            if kind == "trial":
+                cursor = await db.execute(
+                    "SELECT 1 FROM trials WHERE panel_username = ? AND telegram_id != ? LIMIT 1",
+                    (username, uid),
+                )
+            else:
+                cursor = await db.execute(
+                    "SELECT 1 FROM trials WHERE panel_username = ? LIMIT 1",
+                    (username,),
+                )
+            if await cursor.fetchone():
+                await db.rollback()
+                return False
+            await db.execute(
+                """INSERT INTO panel_username_reservations
+                   (username, user_id, transaction_id, kind)
+                   VALUES (?, ?, ?, ?)""",
+                (username, uid, tx_id, kind),
+            )
+            await db.commit()
+            return True
+        except Exception:
+            await db.rollback()
+            raise
+
+
+async def release_panel_username(username: str, kind: str, user_id: int,
+                                 transaction_id: int | None = None) -> None:
+    """Release a reservation previously claimed by this owner/order."""
+    username = str(username or "").strip()
+    if not username:
+        return
+    kind = "trial" if kind == "trial" else "paid"
+    tx_id = int(transaction_id) if transaction_id is not None else None
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute(
+            """DELETE FROM panel_username_reservations
+               WHERE username = ? AND kind = ? AND user_id = ?
+                 AND transaction_id IS ?""",
+            (username, kind, int(user_id), tx_id),
+        )
+        await db.commit()
+
+
+async def set_trial_panel_username(telegram_id: int, username: str) -> None:
+    async with aiosqlite.connect(DB_NAME) as db:
+        await db.execute(
+            """UPDATE trials SET panel_username = ?, updated_at = CURRENT_TIMESTAMP
+               WHERE telegram_id = ?""",
+            (str(username), int(telegram_id)),
+        )
+        await db.commit()
+
+
+async def reset_trial_panel_username(telegram_id: int) -> None:
+    await set_trial_panel_username(
+        telegram_id, panel_naming.trial_pending_placeholder(telegram_id)
+    )
 
 
 async def get_trial(telegram_id: int) -> dict | None:
@@ -2501,7 +2673,7 @@ async def claim_trial_slot(telegram_id: int, data_limit_bytes: int,
     خروجی: {"action": "create"|"redeliver"|"already_used"|"in_progress", "trial": dict|None}
     """
     telegram_id = int(telegram_id)
-    username = trial_panel_username(telegram_id)
+    username = panel_naming.trial_pending_placeholder(telegram_id)
     async with aiosqlite.connect(DB_NAME, isolation_level=None) as db:
         db.row_factory = aiosqlite.Row
         await db.execute("BEGIN IMMEDIATE")
@@ -2553,10 +2725,15 @@ async def claim_trial_slot(telegram_id: int, data_limit_bytes: int,
                 await db.commit()
                 return {"action": "redeliver", "trial": dict(row, status="processing")}
 
-            # failed (یا وضعیت ناشناخته): اجازه تلاش مجدد
+            # failed (یا وضعیت ناشناخته): اجازه تلاش مجدد؛ نامی که قبلاً انتخاب شده
+            # برای بازیابی/بررسی مجدد حفظ می‌شود و فقط placeholder دوباره ساخته می‌شود.
             await db.execute(
                 """UPDATE trials
-                   SET panel_username = ?, status = 'processing', delivered = 0,
+                   SET panel_username = CASE
+                           WHEN panel_username IS NULL OR TRIM(panel_username) = ''
+                                OR panel_username LIKE 'pending:%'
+                           THEN ? ELSE panel_username END,
+                       status = 'processing', delivered = 0,
                        data_limit_bytes = ?, duration_hours = ?, connection_limit = ?,
                        error = NULL, updated_at = CURRENT_TIMESTAMP
                    WHERE telegram_id = ?""",
@@ -3356,7 +3533,14 @@ _REFUND_SAFE_PANEL = """
     COALESCE(ps.status, '') != 'uncertain'
     AND (COALESCE(ps.applied, 0) = 0 OR (
          ps.action = 'create' AND ps.user_id = t.user_id
-         AND ps.panel_username = 'tg' || t.user_id || '_' || t.id
+         AND (ps.panel_username = 'tg' || t.user_id || '_' || t.id
+              OR EXISTS (
+                  SELECT 1 FROM panel_username_reservations r
+                  WHERE r.username = ps.panel_username
+                    AND r.kind = 'paid'
+                    AND r.transaction_id = t.id
+                    AND r.user_id = t.user_id
+              ))
          AND NOT EXISTS (
             SELECT 1 FROM provisioned_services other
             JOIN transactions ot ON ot.id = other.transaction_id
@@ -3521,9 +3705,9 @@ async def claim_purchase_for_approval(tx_id: int, *, auto: bool = False,
                 return {"ok": False, "error": "insufficient_balance"}
             await db.execute(
                 """INSERT INTO provisioned_services (transaction_id, user_id, panel_username)
-                   VALUES (?, ?, ?) ON CONFLICT(transaction_id) DO UPDATE SET
+                   VALUES (?, ?, '') ON CONFLICT(transaction_id) DO UPDATE SET
                        next_retry_at=NULL, updated_at=CURRENT_TIMESTAMP""",
-                (tx_id, tx['user_id'], f"tg{tx['user_id']}_{tx_id}"),
+                (tx_id, tx['user_id']),
             )
             if retry:
                 await db.execute("UPDATE transactions SET status='approved' WHERE id=?", (tx_id,))

@@ -51,6 +51,13 @@ async def _register_user(message: Message) -> tuple[int, str] | None:
         username=user.username,
         first_name=first_name,
     )
+    await db.update_user_profile(
+        user.id,
+        username=user.username or None,
+        first_name=first_name,
+        update_username=True,
+        update_first_name=True,
+    )
     try:
         await db.clear_bot_blocked(user.id)
     except Exception:

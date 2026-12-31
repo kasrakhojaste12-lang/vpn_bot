@@ -110,10 +110,11 @@ class ServiceNotificationTestBase(FeatureBotTestBase):
     async def make_trial(self, uid: int, *, total_bytes: int, used_bytes: int,
                          expire_ts: int, status: str = "active",
                          username: str | None = None) -> str:
-        username = username or db.trial_panel_username(uid)
+        username = username or f"tg{uid}_test"
         await db.get_or_create_user(uid, f"u{uid}", f"User{uid}")
         slot = await db.claim_trial_slot(uid, int(total_bytes), 5, 2)
         self.assertEqual(slot["action"], "create", slot)
+        await db.set_trial_panel_username(uid, username)
         self.state.user_id_counter += 1
         uid_panel = self.state.user_id_counter
         self.state.users[username] = {
@@ -440,7 +441,7 @@ class EndedNotificationTests(ServiceNotificationTestBase):
         now = int(time.time())
         total = GB
         uid = 9861
-        username = db.trial_panel_username(uid)
+        username = f"tg{uid}_test"
         expire_ts = now + 5 * 3600
         await self.make_trial(uid, total_bytes=total, used_bytes=0, expire_ts=expire_ts)
         # انقضا بر اساس زمان گذشته (حتی اگر status هنوز active باشد)
@@ -501,7 +502,7 @@ class EndedNotificationTests(ServiceNotificationTestBase):
     async def test_trial_ended_by_volume_exhaustion_and_reenable_after_volume_added(self):
         now = int(time.time())
         uid = 9863
-        username = db.trial_panel_username(uid)
+        username = f"tg{uid}_test"
         await self.make_trial(uid, total_bytes=GB, used_bytes=GB, expire_ts=now + 5 * 3600)
 
         mark = self.mark()
@@ -612,7 +613,7 @@ class EndedNotificationTests(ServiceNotificationTestBase):
         await self.make_service(uid_paid, "tg9866_1", total_bytes=GB, used_bytes=GB,
                                 expire_ts=now + 5 * 86400)
         uid_trial = 9867
-        trial_name = db.trial_panel_username(uid_trial)
+        trial_name = f"tg{uid_trial}_test"
         await self.make_trial(uid_trial, total_bytes=GB, used_bytes=0,
                               expire_ts=now - 10, status="expired")
 

@@ -33,6 +33,16 @@ class BanCheckMiddleware(BaseMiddleware):
 
         if user and not membership.is_admin(user.id):
             db_user = await db.get_user(user.id)
+            if db_user:
+                latest_username = getattr(user, "username", None) or None
+                stored_username = db_user.get("username") or None
+                if stored_username != latest_username:
+                    try:
+                        await db.update_user_profile(user.id, username=latest_username)
+                    except Exception:
+                        logging.getLogger(__name__).debug(
+                            "به‌روزرسانی نام کاربری تلگرام ناموفق بود", exc_info=True
+                        )
             if db_user and db_user["is_banned"]:
                 banned_text = await menu_service.text("error_banned_text")
                 if isinstance(event, CallbackQuery):

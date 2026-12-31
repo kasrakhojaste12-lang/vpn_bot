@@ -174,10 +174,17 @@ class ProvisionRecoveryTests(InstantBase):
 
     async def test_unrelated_or_mismatched_created_account_never_delivered(self):
         client = await prov.get_client()
-        await client.create_user(self.panel_username(self.uid, 1), data_limit=100, expire=0)
-        tx = await self.buy()
-        self.assertEqual((await db.get_transaction(tx))['status'], 'failed')
-        await self.check_wallet(0, 900000)
+        # نام کاندید اول متعلق به حساب دیگری است؛ نباید تصادفاً تصاحب یا حذف شود.
+        unrelated = self.panel_username(self.uid, 1)
+        await client.create_user(unrelated, data_limit=100, expire=0)
+        first = await self.buy()
+        self.assertEqual((await db.get_transaction(first))['status'], 'provisioned')
+        self.assertEqual(len(self.state.users), 2)
+        self.assertIn(f"u{self.uid}_2", self.state.users)
+        self.assertEqual(self.state.users[unrelated]['data_limit'], 100)
+        await self.check_wallet(0, 810000)
+        # سرویس فعلی غیرفعال است تا خرید بعدی ناچاراً نام جدید بسازد.
+        self.state.users[f"u{self.uid}_2"]['status'] = 'disabled'
         original = pg.PasarGuardClient.create_user
 
         async def lost_reply(client, *args, **kwargs):
@@ -186,14 +193,14 @@ class ProvisionRecoveryTests(InstantBase):
 
         with patch.object(pg.PasarGuardClient, 'create_user', lost_reply):
             tx = await self.buy()
-        account = self.state.users[self.panel_username(self.uid, tx)]
+        account = self.state.users[f"u{self.uid}_3"]
         for field, value in [('status', 'disabled'), ('data_limit', 1), ('note', 'someone else')]:
             with patch.dict(account, {field: value}):
                 self.assertFalse((await prov.retry_purchase(self.rbot, tx))['ok'])
-        await self.check_wallet(90000, 900000)
-        self.assertFalse(self.rbot.photos)
+        await self.check_wallet(90000, 810000)
+        self.assertEqual(len(self.rbot.photos), 1)
         self.assertTrue((await prov.retry_purchase(self.rbot, tx))['ok'])
-        await self.check_wallet(0, 810000)
+        await self.check_wallet(0, 720000)
 
     async def test_manual_not_hidden_and_specific_renewal_targets_selected_account(self):
         manual = await db.create_transaction(self.uid, 150000, 'purchase', 'delivered', plan_key='vol_50')
@@ -201,7 +208,7 @@ class ProvisionRecoveryTests(InstantBase):
         name1 = self.panel_username(self.uid, first)
         self.state.users[name1]['status'] = 'disabled'
         second = await self.buy('vol_40')
-        name2 = self.panel_username(self.uid, second)
+        name2 = f"u{self.uid}_2"
         self.state.users[name1]['status'] = 'active'
         await services.renew_plan(self.rbot, self.uid, first)
         self.assertEqual(self.state.users[name1]['data_limit'], 60 * prov.GB)
@@ -297,7 +304,7 @@ class ProvisionRecoveryTests(InstantBase):
         with patch.object(pg.PasarGuardClient, 'create_user', lost_reply):
             uncertain = await self.buy()
         refund = await db.create_transaction(self.uid, 1000, 'purchase', 'refund_pending', plan_key='vol_30')
-        await db.get_or_create_service_record(refund, self.uid, self.panel_username(self.uid, refund))
+        await db.get_or_create_service_record(refund, self.uid, f"tg{self.uid}_{refund}")
         self.assertTrue((await prov.retry_purchase(self.rbot, failed))['ok'])
         self.assertTrue((await prov.retry_purchase(self.rbot, uncertain))['ok'])
         with self.assertRaises(prov.ProvisioningError):
@@ -307,7 +314,7 @@ class ProvisionRecoveryTests(InstantBase):
     async def test_missing_legacy_plans_do_not_block_snapshot_retry(self):
         for _ in range(5):
             tx = await db.create_transaction(self.uid, 1000, 'purchase', 'failed', plan_key='missing')
-            await db.get_or_create_service_record(tx, self.uid, self.panel_username(self.uid, tx))
+            await db.get_or_create_service_record(tx, self.uid, f"tg{self.uid}_{tx}")
         self.state.outage = True
         tx = await self.buy()
         self.state.outage = False

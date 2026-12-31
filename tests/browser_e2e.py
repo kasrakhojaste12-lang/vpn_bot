@@ -1012,7 +1012,7 @@ async def run():
             })()""" % pending_tx_id)
             await cdp.wait_for("!!document.querySelector('.modal-overlay') && document.querySelector('.modal-overlay').textContent.includes('تایید و ساخت خودکار کانفیگ')")
             await cdp.evaluate("__clickText('.modal-overlay button', 'تایید و ساخت')")
-            expected_panel_username = f"tg{e2e_user_id}_{pending_tx_id}"
+            expected_panel_username = "e2euser_1"
             await cdp.wait_for("document.querySelector('#toast').textContent.includes('کانفیگ با موفقیت ساخته')", timeout=15)
             await cdp.wait_for("""(() => {
               const rows = [...document.querySelectorAll('.tbl tbody tr')];

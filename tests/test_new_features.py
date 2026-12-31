@@ -832,7 +832,7 @@ class PlanExpiryFlowTests(FeatureBotTestBase):
         tx1 = (await db.get_user_transactions(uid))[0]
         self.assertEqual(tx1["status"], "awaiting_delivery")
         self.assertEqual(tx1["amount"], 150000)
-        username = f"tg{uid}_{tx1['id']}"
+        username = f"u{uid}_1"
 
         before = int(time.time())
         res = await self.req("POST", f"/orders/{tx1['id']}/approve", {})

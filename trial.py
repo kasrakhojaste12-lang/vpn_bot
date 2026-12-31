@@ -4,7 +4,7 @@
 
 - هر کاربر تلگرام فقط یک بار می‌تواند تست بگیرد (رکورد یکتا در جدول trials با
   claim اتمیک BEGIN IMMEDIATE؛ دو کلیک هم‌زمان فقط یک کاربر پنل می‌سازند).
-- کاربر پنل با الگوی tg<telegram_id>_test در PasarGuard ساخته می‌شود.
+- کاربر پنل جدید با الگوی <base>_test_<counter> ساخته می‌شود (base از نام کاربری تلگرام و در نبود آن tg<telegram_id>).
 - حجم/مدت/محدودیت دستگاه از تنظیمات پنل مدیریت (app_settings) خوانده می‌شود.
 - یادداشت مهم درباره PasarGuard: مدل رسمی User فیلدی برای «حداکثر اتصال هم‌زمان/IP»
   ندارد؛ نزدیک‌ترین گزینه پشتیبانی‌شده hwid_limit (محدودیت دستگاه‌های مجاز/HWID) است
@@ -23,6 +23,7 @@ import time
 import config
 import database as db
 import menu_service
+import panel_username as panel_naming
 import provisioning
 from pasarguard import PasarGuardError, PasarGuardNotFound
 
@@ -154,6 +155,109 @@ async def request_trial(bot, telegram_id: int, first_name: str = "") -> dict:
         _in_flight.discard(telegram_id)
 
 
+def _trial_note(telegram_id: int) -> str:
+    return f"free trial tg {int(telegram_id)}"
+
+
+async def _activate_existing_trial_account(client, username: str, data_limit: int,
+                                           expire: int, hwid_limit: int | None):
+    """Re-use a trial account that already belongs to this trial (partial/crash)."""
+    account = await client.modify_user(
+        username,
+        data_limit=data_limit,
+        expire=expire,
+        status="active",
+        hwid_limit=hwid_limit,
+    )
+    await client.reset_usage(username)
+    return account or await client.get_user(username)
+
+
+async def _reconcile_stored_trial_account(client, telegram_id: int, username: str,
+                                          data_limit: int, expire: int,
+                                          hwid_limit: int | None):
+    note = _trial_note(telegram_id)
+    try:
+        existing = await client.get_user(username)
+    except PasarGuardNotFound:
+        existing = None
+    if existing is not None:
+        if str(existing.get("note") or "") != note:
+            raise PasarGuardError("نام کاربری تست در پنل متعلق به این کاربر نیست؛ نیاز به بررسی دستی دارد.")
+        return await _activate_existing_trial_account(
+            client, username, data_limit, expire, hwid_limit
+        )
+    try:
+        account = await client.create_user(
+            username,
+            data_limit=data_limit,
+            expire=expire,
+            note=note,
+            hwid_limit=hwid_limit,
+        )
+        return account or await client.get_user(username)
+    except PasarGuardError as exc:
+        if exc.status != 409:
+            raise
+        existing = await client.get_user(username)
+        if not existing or str(existing.get("note") or "") != note:
+            raise PasarGuardError("نام کاربری تست در پنل متعلق به این کاربر نیست؛ نیاز به بررسی دستی دارد.")
+        return await _activate_existing_trial_account(
+            client, username, data_limit, expire, hwid_limit
+        )
+
+
+async def _allocate_fresh_trial_account(client, telegram_id: int, data_limit: int,
+                                        expire: int, hwid_limit: int | None):
+    note = _trial_note(telegram_id)
+    user = await db.get_user(telegram_id)
+    base = panel_naming.build_base(
+        (user or {}).get("username"), telegram_id, panel_naming.TRIAL_MARKER
+    )
+    for counter in range(1, panel_naming.MAX_COUNTER + 1):
+        candidate = panel_naming.build_candidate(
+            base, counter, panel_naming.TRIAL_MARKER
+        )
+        if not await db.claim_panel_username_candidate(
+            candidate, telegram_id, None, kind="trial"
+        ):
+            continue
+        try:
+            existing = await client.get_user(candidate)
+        except PasarGuardNotFound:
+            existing = None
+        except PasarGuardError:
+            await db.release_panel_username(candidate, "trial", telegram_id, None)
+            raise
+        if existing is not None:
+            await db.release_panel_username(candidate, "trial", telegram_id, None)
+            continue
+        try:
+            await db.set_trial_panel_username(telegram_id, candidate)
+        except Exception:
+            await db.release_panel_username(candidate, "trial", telegram_id, None)
+            raise
+        try:
+            account = await client.create_user(
+                candidate,
+                data_limit=data_limit,
+                expire=expire,
+                note=note,
+                hwid_limit=hwid_limit,
+            )
+            return candidate, (account or await client.get_user(candidate))
+        except PasarGuardError as exc:
+            if exc.status == 409:
+                await db.release_panel_username(candidate, "trial", telegram_id, None)
+                await db.reset_trial_panel_username(telegram_id)
+                continue
+            if exc.status in (400, 401, 403, 404, 422):
+                await db.release_panel_username(candidate, "trial", telegram_id, None)
+                await db.reset_trial_panel_username(telegram_id)
+            raise
+    raise PasarGuardError("نام کاربری آزاد برای ساخت تست پیدا نشد؛ لطفاً بعداً تلاش کنید.")
+
+
 async def _request_trial(bot, telegram_id: int, first_name: str) -> dict:
     """پردازش کامل درخواست تست رایگان.
 
@@ -183,44 +287,23 @@ async def _request_trial(bot, telegram_id: int, first_name: str) -> dict:
     if action == "redeliver":
         return await _send_claimed_trial(bot, telegram_id, first_name, trial)
 
-    username = db.trial_panel_username(telegram_id)
+    stored_username = str(trial.get("panel_username") or "").strip()
     expire_at_target = int(time.time()) + duration_hours * 3600
     hwid_limit = connection_limit if connection_limit > 0 else None
 
     # ---------- ساخت/ویرایش کاربر در PasarGuard ----------
     try:
         client = await provisioning.get_client()
-        account = None
-        try:
-            existing = await client.get_user(username)
-        except PasarGuardNotFound:
-            existing = None
-
-        if not existing:
-            try:
-                account = await client.create_user(
-                    username,
-                    data_limit=data_limit_bytes,
-                    expire=expire_at_target,
-                    note=f"free trial tg {telegram_id}",
-                    hwid_limit=hwid_limit,
-                )
-            except PasarGuardError as exc:
-                if exc.status != 409:
-                    raise
-                existing = await client.get_user(username)
-        if existing:
-            # A partial account is not a fresh trial until its usage reset succeeds.
-            account = await client.modify_user(
-                username,
-                data_limit=data_limit_bytes,
-                expire=expire_at_target,
-                status="active",
-                hwid_limit=hwid_limit,
+        if panel_naming.is_pending_username(stored_username):
+            username, account = await _allocate_fresh_trial_account(
+                client, telegram_id, data_limit_bytes, expire_at_target, hwid_limit,
             )
-            await client.reset_usage(username)
-        if not account:
-            account = await client.get_user(username)
+        else:
+            username = stored_username
+            account = await _reconcile_stored_trial_account(
+                client, telegram_id, username, data_limit_bytes,
+                expire_at_target, hwid_limit,
+            )
 
         if hwid_limit is not None and isinstance(account, dict) and "hwid_limit" not in account:
             logger.warning(

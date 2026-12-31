@@ -110,6 +110,11 @@ async def cmd_start(message: Message, bot: Bot):
         referred_by=referred_by,
         referral_target=REFERRAL_BONUS_COUNT,
     )
+    if not is_new_user:
+        latest_username = username or None
+        if (user.get("username") or None) != latest_username:
+            await db.update_user_profile(telegram_id, username=latest_username)
+            user = {**user, "username": latest_username}
 
     if user["is_banned"]:
         await message.answer(await menu_service.text("error_banned_text"))

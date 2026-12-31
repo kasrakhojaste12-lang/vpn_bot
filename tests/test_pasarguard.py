@@ -342,7 +342,7 @@ class PasarguardProvisioningTests(BasePanelTest):
         return tx_id
 
     def panel_username(self, user_id, tx_id):
-        return f"tg{user_id}_{tx_id}"
+        return f"u{user_id}_1"
 
     def customer_messages(self, user_id):
         return [m for m in self.fake_bot.sent if m["chat_id"] == user_id]
@@ -497,7 +497,7 @@ class PasarguardProvisioningTests(BasePanelTest):
 
         record = await db.get_service_by_transaction(tx_id)
         self.assertEqual(record["status"], "failed")
-        self.assertEqual(record["panel_username"], username)
+        self.assertEqual(record["panel_username"], "")
         self.assertEqual(record["attempts"], 1)
         self.assertTrue(record["last_error"])
         self.assertGreater(record["next_retry_at"], int(time.time()))
@@ -637,7 +637,7 @@ class PasarguardProvisioningTests(BasePanelTest):
         data = await res.json()
         self.assertTrue(data["ok"], data)
         self.assertEqual(data["result"]["action"], "create")
-        name1 = self.panel_username(user_id, tx1)
+        name1 = "extuser_1"
         self.assertEqual(data["result"]["panel_username"], name1)
         u1 = self.state.users[name1]
         self.assertEqual(u1["data_limit"], 10 * GB)
@@ -694,7 +694,7 @@ class PasarguardProvisioningTests(BasePanelTest):
         data5 = await res.json()
         self.assertTrue(data5["ok"], data5)
         self.assertEqual(data5["result"]["action"], "create")
-        name5 = self.panel_username(user_id, tx5)
+        name5 = "extuser_2"
         self.assertEqual(data5["result"]["panel_username"], name5)
         self.assertEqual(len(self.state.users), 2)
         u5 = self.state.users[name5]

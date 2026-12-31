@@ -181,7 +181,7 @@ class CustomVolumeBotTests(InstantBase):
         self.assertEqual(snapshot["duration_days"], 30)
         self.assertEqual(snapshot["title"], "📊 سرویس حجمی | 50 گیگابایت | 1 ماهه")
 
-        username = provisioning.build_panel_username(uid, tx["id"])
+        username = f"u{uid}_1"
         self.assertEqual(set(self.state.users.keys()), {username})
         self.assertEqual(self.state.users[username]["data_limit"], 50 * provisioning.GB)
         record = await db.get_service_by_transaction(tx["id"])
@@ -264,7 +264,7 @@ class CustomVolumeBotTests(InstantBase):
         self.assertEqual(tx["price_per_gb"], 3500)
         self.assertEqual((await db.get_user(uid))["wallet_balance"], 0)
         self.assertIsNone(await db.get_pending_purchase(uid))
-        self.assertEqual(self.state.users[provisioning.build_panel_username(uid, tx["id"])]["data_limit"], 50 * provisioning.GB)
+        self.assertEqual(self.state.users[f"u{uid}_1"]["data_limit"], 50 * provisioning.GB)
 
         # بخش دوم: تغییر قیمت هر گیگابایت پیش از ادامه → پیام قیمت جدید + محاسبه مجدد تخفیف روی قیمت جدید
         uid2 = 8204
@@ -327,7 +327,7 @@ class CustomVolumeBotTests(InstantBase):
         charges = [r for r in await self.ledger(uid) if r["type"] == "purchase_charge"]
         self.assertEqual(len(charges), 1)
         self.assertEqual(charges[0]["amount"], -175000)
-        username = provisioning.build_panel_username(uid, tx["id"])
+        username = f"u{uid}_1"
         self.assertEqual(self.state.users[username]["data_limit"], 50 * provisioning.GB)
         rec = await db.get_service_by_transaction(tx["id"])
         self.assertGreaterEqual(rec["expire_at"], int(time.time()) + 30 * 86400 - 60)

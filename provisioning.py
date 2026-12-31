@@ -13,8 +13,10 @@ Idempotency:
   - تغییر وضعیت با claim_transaction (atomic) انجام می‌شود؛ دو بار تایید همزمان
     فقط یک بار موفق می‌شود.
   - provisioned_services.transaction_id UNIQUE است؛ برای هر سفارش یک رکورد.
-  - نام کاربری پنل برای سفارش جدید قطعی است: tg<telegram_id>_<order_id>
-  - قبل از ساخت، وجود کاربر در پنل بررسی می‌شود؛ در صورت وجود دوباره ساخته نمی‌شود.
+  - نام کاربری پنل برای سرویس جدید: <base>_<counter> بر اساس نام کاربری تلگرام
+    (با fallback به tg<telegram_id>)؛ شمارنده در دیتابیس و پنل یکتا می‌شود.
+  - قبل از ساخت، آزاد بودن نام در دیتابیس و پنل بررسی می‌شود؛ در صورت اشغال بودن
+    یا خطای 409 شمارنده بعدی امتحان می‌شود.
   - ستون applied نشان می‌دهد create/modify در پنل انجام شده؛ تلاش مجدد پس از آن
     دیگر حجم/زمان را دوباره اضافه نمی‌کند و فقط لینک را می‌گیرد و پیام را می‌فرستد.
 
@@ -27,7 +29,7 @@ Idempotency:
                  → سرویس منقضی: از همین حالا (اکنون + مدت جدید) شروع می‌شود
                  (اگر expire فعلی 0=بدون انقضا باشد → 0؛ اگر پلن مدت نداشته باشد → بدون تغییر)
   در غیر این صورت (کاربر پنلی قابل تمدید ندارد یا وضعیت آن disabled/on_hold/limited است)
-  کاربر جدید tg<telegram_id>_<order_id> ساخته می‌شود.
+  کاربر جدید با نام جدید <base>_<counter> ساخته می‌شود.
 """
 from __future__ import annotations
 
@@ -45,6 +47,7 @@ import config
 import database as db
 import instant_delivery
 import menu_service
+import panel_username as panel_naming
 from pasarguard import (
     PanelConfig,
     PasarGuardAuthError,
@@ -118,10 +121,6 @@ def plan_expire_timestamp(plan: dict, now: int | None = None) -> int:
         return 0
     now = int(now if now is not None else time.time())
     return now + days * 86400
-
-
-def build_panel_username(user_id: int, transaction_id: int) -> str:
-    return f"tg{int(user_id)}_{int(transaction_id)}"
 
 
 def format_traffic(num_bytes: int | None) -> str:
@@ -636,19 +635,76 @@ async def _panel_write(tx_id, operation):
 
 
 async def _create_account(client, tx, plan, record):
+    """Create a fresh panel user with a DB/panel-unique generated username.
+
+    For an uncertain record the previously chosen username is reconciled and no new
+    name is ever allocated. Extensions/renewals never enter this function.
+    """
     uid, tx_id = tx["user_id"], tx["id"]
-    name = build_panel_username(uid, tx_id)
     note = f"order #{tx_id} tg {uid}"
     uncertain = record["status"] == "uncertain"
-    if uncertain and record["panel_username"] != name:
-        raise ProvisioningError("نام کاربر پنل با سفارش یکسان نیست.")
-    try:
-        account = await client.get_user(name)
-    except PasarGuardNotFound:
-        # The previous POST either never happened or did not leave an account.
-        limit = plan_volume_bytes(plan)
-        expire = plan_expire_timestamp(plan)
-        groups = await client.resolve_group_ids()
+
+    if uncertain:
+        name = str(record.get("panel_username") or "").strip()
+        if panel_naming.is_pending_username(name):
+            raise ProvisioningError("نام کاربر پنل برای این سفارش ثبت نشده است.")
+        limit, expire = record["data_limit_bytes"], record["expire_at"]
+        try:
+            account = await client.get_user(name)
+        except PasarGuardNotFound:
+            # The previous POST either never happened or did not leave an account.
+            limit, expire = plan_volume_bytes(plan), plan_expire_timestamp(plan)
+            groups = await client.resolve_group_ids()
+            await db.update_service_record(
+                tx_id, status="uncertain", panel_username=name, action="create",
+                data_limit_bytes=limit, expire_at=expire, panel_user_id=None,
+            )
+            try:
+                account = await _panel_write(tx_id, client.create_user(
+                    name, data_limit=limit, expire=expire, group_ids=groups, note=note,
+                ))
+            except PasarGuardError as exc:
+                if exc.status != 409:
+                    raise
+                account = await client.get_user(name)
+            account = account or await client.get_user(name)
+        else:
+            # A coincidental username alone is not proof of ownership.
+            if record.get("panel_user_id") is not None:
+                _check_account(account, name, record.get("panel_user_id"))
+        _check_account(account, name, record.get("panel_user_id"))
+        if account.get("note") != note or _panel_terms(account) != (limit, expire):
+            raise ProvisioningError("مشخصات کاربر پنل با سفارش یکسان نیست.")
+        return account
+
+    user = await db.get_user(uid)
+    base = panel_naming.build_base((user or {}).get("username"), uid)
+    limit = plan_volume_bytes(plan)
+    expire = plan_expire_timestamp(plan)
+    groups = None
+
+    for counter in range(1, panel_naming.MAX_COUNTER + 1):
+        name = panel_naming.build_candidate(base, counter)
+        if not await db.claim_panel_username_candidate(name, uid, tx_id, kind="paid"):
+            continue
+        try:
+            existing = await client.get_user(name)
+        except PasarGuardNotFound:
+            existing = None
+        except PasarGuardError:
+            await db.release_panel_username(name, "paid", uid, tx_id)
+            raise
+        if existing is not None:
+            # Never take over a panel account that merely shares our candidate name.
+            await db.release_panel_username(name, "paid", uid, tx_id)
+            continue
+
+        if groups is None:
+            try:
+                groups = await client.resolve_group_ids()
+            except Exception:
+                await db.release_panel_username(name, "paid", uid, tx_id)
+                raise
         await db.update_service_record(
             tx_id, status="uncertain", panel_username=name, action="create",
             data_limit_bytes=limit, expire_at=expire, panel_user_id=None,
@@ -659,18 +715,24 @@ async def _create_account(client, tx, plan, record):
             ))
         except PasarGuardError as exc:
             if exc.status != 409:
+                if exc.status in (400, 401, 403, 404, 422):
+                    await db.release_panel_username(name, "paid", uid, tx_id)
+                    await db.update_service_record(
+                        tx_id, status="failed", panel_username="",
+                    )
                 raise
-            account = await client.get_user(name)
+            # The name appeared between lookup and create; try the next counter.
+            await db.release_panel_username(name, "paid", uid, tx_id)
+            await db.update_service_record(tx_id, status="failed", panel_username="")
+            continue
         account = account or await client.get_user(name)
-    else:
-        # A coincidental username alone is not proof of ownership.
-        if not uncertain:
-            raise ProvisioningError("نام کاربر پنل از قبل وجود دارد؛ نیاز به بررسی دستی دارد.")
-        limit, expire = record["data_limit_bytes"], record["expire_at"]
-    _check_account(account, name, record.get("panel_user_id") if uncertain else None)
-    if account.get("note") != note or _panel_terms(account) != (limit, expire):
-        raise ProvisioningError("مشخصات کاربر پنل با سفارش یکسان نیست.")
-    return account
+        _check_account(account, name, None)
+        if account.get("note") != note or _panel_terms(account) != (limit, expire):
+            raise ProvisioningError("مشخصات کاربر پنل با سفارش یکسان نیست.")
+        return account
+
+    await db.update_service_record(tx_id, status="failed", panel_username="")
+    raise ProvisioningError("نام کاربری آزاد برای ساخت سرویس پیدا نشد؛ لطفاً بعداً تلاش کنید.")
 
 
 async def _extend_account(client, tx_id, name, plan, record):

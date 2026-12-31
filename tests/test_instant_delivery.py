@@ -112,7 +112,7 @@ class InstantBase(FeatureBotTestBase):
             await db.update_balance(uid, balance)
 
     def panel_username(self, uid: int, tx_id: int) -> str:
-        return provisioning.build_panel_username(uid, tx_id)
+        return f"u{uid}_1"
 
     async def admin_messages(self) -> list[dict]:
         return [m for m in self.rbot.sent if m["chat_id"] == ADMIN_ID]

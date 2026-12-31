@@ -24,6 +24,7 @@ class RefundRecoveryTests(AutoRefundBase):
 
     async def created_account(self, tx):
         name = self.panel_username(self.uid, tx)
+        self.assertTrue(await db.claim_panel_username_candidate(name, self.uid, tx, kind="paid"))
         client = await provisioning.get_client()
         account = await client.create_user(name, data_limit=1024, expire=0)
         await db.get_or_create_service_record(tx, self.uid, name)

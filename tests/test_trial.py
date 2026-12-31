@@ -135,7 +135,7 @@ class TrialTestBase(FeatureBotTestBase):
 class TrialFlowTests(TrialTestBase):
     async def test_success_delivery_payload_limits_and_once_per_user(self):
         uid = 9701
-        username = f"tg{uid}_test"
+        username = f"tg{uid}_test_1"
         before = int(time.time())
         mark = self.mark()
         await self.feed_callback("get_trial", uid, first_name="Ali")
@@ -215,7 +215,7 @@ class TrialFlowTests(TrialTestBase):
 
     async def test_simultaneous_double_click_creates_only_one_panel_user(self):
         uid = 9702
-        username = f"tg{uid}_test"
+        username = f"tg{uid}_test_1"
         results = await asyncio.gather(
             trial.request_trial(self.tg_bot, uid, "Ali"),
             trial.request_trial(self.tg_bot, uid, "Ali"),
@@ -271,7 +271,7 @@ class TrialFlowTests(TrialTestBase):
 
     async def test_panel_failure_then_retry_and_partial_existing_panel_user(self):
         uid = 9704
-        username = f"tg{uid}_test"
+        username = f"tg{uid}_test_1"
         self.state.outage = True
         res = await trial.request_trial(self.tg_bot, uid, "Ali")
         self.assertEqual(res["status"], "error")
@@ -291,7 +291,11 @@ class TrialFlowTests(TrialTestBase):
 
         # وجود نیمه‌کاره کاربر در پنل (مثلاً کرش پس از ساخت): ویرایش + ریست مصرف به‌جای ساخت دوباره
         uid2 = 9705
-        username2 = f"tg{uid2}_test"
+        username2 = f"tg{uid2}_test_1"
+        slot = await db.claim_trial_slot(uid2, GB, 5, 2)
+        self.assertEqual(slot["action"], "create")
+        await db.set_trial_panel_username(uid2, username2)
+        await db.mark_trial_failed(uid2, "crash")
         self.state.user_id_counter += 1
         pid = self.state.user_id_counter
         self.state.users[username2] = {
@@ -303,7 +307,7 @@ class TrialFlowTests(TrialTestBase):
             "expire": None,
             "hwid_limit": None,
             "group_ids": [1],
-            "note": "",
+            "note": f"free trial tg {uid2}",
             "data_limit_reset_strategy": "no_reset",
             "sub_token": f"tok{pid}",
             "created_at": "2026-01-01T00:00:00Z",
@@ -329,7 +333,7 @@ class TrialFlowTests(TrialTestBase):
 
     async def test_delivery_failure_redeliver_without_recreating_and_blocked_marking(self):
         uid = 9706
-        username = f"tg{uid}_test"
+        username = "alice_test_1"
         session = FlakyPhotoSession(uid, fail_count=1, error_text="Temporary delivery failure")
         bot = Bot(
             token="123456:TEST_TOKEN_FOR_UNIT_TESTS",
@@ -396,7 +400,7 @@ class TrialFlowTests(TrialTestBase):
     async def test_relative_subscription_url_delivered_as_full_copyable_url(self):
         self.state.relative_subscription_url = True
         uid = 9709
-        username = f"tg{uid}_test"
+        username = f"tg{uid}_test_1"
         mark = self.mark()
         res = await trial.request_trial(self.tg_bot, uid, "Ali")
         self.assertEqual(res["status"], "success", res)
@@ -478,7 +482,7 @@ class TrialFlowTests(TrialTestBase):
 
     async def test_caption_error_falls_back_to_photo_and_separate_text(self):
         uid = 9716
-        username = f"tg{uid}_test"
+        username = f"tg{uid}_test_1"
 
         class CaptionTooLongSession(CaptureSession):
             def __init__(self):
@@ -592,7 +596,7 @@ class TrialSettingsApiTests(TrialTestBase):
         })
         self.assertEqual(res.status, 200, await res.text())
         uid = 9711
-        username = f"tg{uid}_test"
+        username = f"tg{uid}_test_1"
         before = int(time.time())
         mark = self.mark()
         await self.feed_callback("get_trial", uid, first_name="Sara")
@@ -641,7 +645,7 @@ class TrialSettingsApiTests(TrialTestBase):
         self.assertEqual(data["total"], 1)
         item = data["trials"][0]
         self.assertEqual(item["telegram_id"], uid)
-        self.assertEqual(item["panel_username"], f"tg{uid}_test")
+        self.assertEqual(item["panel_username"], "trialuser_test_1")
         self.assertEqual(item["status_label"], "فعال")
         self.assertTrue(item["delivered"])
         self.assertEqual(item["volume_text"], "1 گیگابایت")

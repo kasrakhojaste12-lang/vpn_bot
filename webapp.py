@@ -105,6 +105,10 @@ async def auth_middleware(request: web.Request, handler):
     db_user = await db.get_user(tg_id)
     if db_user is None:
         return web.json_response({"error": "not_registered"}, status=403)
+    latest_username = user.get("username") or None
+    if (db_user.get("username") or None) != latest_username:
+        await db.update_user_profile(tg_id, username=latest_username)
+        db_user["username"] = latest_username
     if db_user["is_banned"] and not is_admin:
         return web.json_response({"error": "banned"}, status=403)
 

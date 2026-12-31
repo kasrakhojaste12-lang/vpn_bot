@@ -112,7 +112,7 @@ class AutoRefundBase(FeatureBotTestBase):
             await db.update_balance(uid, balance)
 
     def panel_username(self, uid: int, tx_id: int) -> str:
-        return provisioning.build_panel_username(uid, tx_id)
+        return f"u{uid}_1"
 
     def panel_users(self) -> dict:
         return self.state.users
@@ -297,7 +297,7 @@ class AutoApprovalFlowTests(AutoRefundBase):
         tx2_row = await db.get_transaction(tx2)
         self.assertEqual(tx2_row["status"], "awaiting_delivery")
         self.assertIsNone(tx2_row["approval_mode"])
-        self.assertNotIn(self.panel_username(uid, tx2), self.panel_users())
+        self.assertNotIn(f"u{uid}_2", self.panel_users())
         manual_msgs = [m for m in await self.admin_messages() if str(tx2) in m["text"]]
         self.assertEqual(len(manual_msgs), 1)
         self.assertEqual(len(kb_buttons(manual_msgs[0]["reply_markup"])), 3)
@@ -689,6 +689,7 @@ class RefundBotFlowTests(AutoRefundBase):
             payment_state="legacy_charged",
         )
         username1 = self.panel_username(uid, tx1)
+        self.assertTrue(await db.claim_panel_username_candidate(username1, uid, tx1, kind="paid"))
         client = await provisioning.get_client()
         await client.create_user(username1, data_limit=1024, expire=0, note="test")
         await db.get_or_create_service_record(tx1, uid, username1)
